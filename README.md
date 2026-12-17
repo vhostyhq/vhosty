@@ -18,6 +18,7 @@ myspace.test       →  https://myspace.yourdomain.dev      a site on Herd, Vale
 
 - Real HTTPS: a trusted Let's Encrypt wildcard certificate, with no browser warnings and no local CA to install.
 - Private: everything is reachable only from your tailnet. Nothing is exposed to the internet, and no router ports are opened.
+- Public when you choose: [publish](#publishing) a live copy of a site on one of your own domains, through a Cloudflare Tunnel.
 - One command per name, or none: give a port a name, or drop a folder in and it's live.
 - Optionally a full PHP web server: several PHP versions side by side, pinned per site, with per-site settings, Laravel Octane and git worktrees.
 - Or HTTPS in front of the PHP server you already use.
@@ -539,6 +540,165 @@ Worktree databases are throwaway, so `vhosty services backup` skips exactly the 
 current worktree sites record, and says which. Without sites, these
 commands are off; with [forwarding](#forward), use `git worktree add` and the server's own `link`.
 
+### Publishing
+
+A site can also go on the internet, on a domain of your own: a **live copy** of it,
+served from this machine through a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/).
+Nothing is opened on your router and your home IP stays hidden: `cloudflared` connects
+out to Cloudflare, and Cloudflare brings visitors' requests back. Linux only, for now.
+
+It's for personal sites on an always-on machine, not hosting with promises: when the
+machine, its power or its internet connection is down, so are the sites.
+
+A public site can have a hole in it, so each live copy is [shut in](#what-a-hacked-site-can-reach):
+it runs as a Linux user of its own, in a sandbox, with its own database, and can't reach
+your files, your other projects, this machine's services, your network or your tailnet.
+There's no less strict way to publish. Setting that up takes `sudo`, so `publish`,
+`deploy` and `unpublish` may ask for your password.
+
+```bash
+vhosty publish example.com portfolio --stage   # a live copy in /srv/vhosty/example.com, private for now
+vhosty publish example.com                     # public: https://example.com
+vhosty deploy example.com                      # git pull, build, migrate: the deploy script
+vhosty deploy example.com --env                # edit its .env
+vhosty run example.com php artisan about       # a command in the live copy, as its user
+vhosty published                               # what's public and staged, and the last deploy
+vhosty unpublish example.com                   # off the internet; the old DNS records come back
+vhosty unpublish example.com --delete          # ...and the live copy and its database go too
+```
+
+`vhosty publish <domain> <site>` (the site defaults to the folder you're in):
+
+1. **Makes a Linux user** for it, `vhs-<name>`, and clones the site into
+   `/srv/vhosty/<domain>/app` from its git
+   remote, at the remote's default branch or `--branch`. So the live copy has what's
+   pushed, never uncommitted work. A site with no remote is cloned from its own
+   committed work; one that isn't in git is copied. vhosty fetches the code as you, so
+   the live copy never has your keys.
+2. **Gives it a database of its own**, with a login only the site has: in a Postgres
+   container of its own, on a MySQL server that live copies share (a MySQL takes some
+   450 MB, a Postgres 40), or a sqlite file. They run the same image as dev's, but aren't
+   your [Docker services](#docker-services): those let anyone on this machine in as root,
+   with no password. It starts empty;
+   `--copy-db` copies dev's, and `--import-db dump.sql[.gz]` loads a dump, say from
+   the server the site is moving off. A dump that names its database (`USE`,
+   `CREATE DATABASE`) is refused, as it would load into that one.
+3. **Writes a production `.env`** from dev's: `APP_ENV=production`, `APP_DEBUG=false`,
+   `APP_URL=https://<domain>`, a new `APP_KEY`. An app that keeps its queue, cache or
+   sessions in Redis gets a Redis of its own too (`--redis` for one that uses it some
+   other way). Then
+   it names what still looks like dev, by name and never by value: mail going to
+   Mailpit, test-mode keys, `localhost` or `.yourdomain.dev` addresses.
+4. **Runs its deploy script** (below) for the first time.
+5. **Points the domain at the tunnel**, and `www` too at a domain's apex (it redirects
+   to the bare domain; `--no-www` leaves it alone).
+
+`--stage` stops before the last step. The live copy is also a site of its own on your
+tailnet, the domain with dashes (`https://example-com.yourdomain.dev`), so you can try it
+first.
+
+**DNS.** A domain that already has records (it's hosted somewhere else, say) stops
+publishing, which lists them. `--overwrite-dns` replaces them, after saving them, and
+`vhosty unpublish` puts them back exactly: while the old server is still running,
+unpublishing is a full rollback. Only the domain's (and `www`'s) A, AAAA and CNAME
+records are touched: mail, TXT and every other name stay.
+
+**Deploy scripts.** Each live copy has one, written for what's in it, as on Forge:
+
+```bash
+git pull --ff-only origin "$VHOSTY_BRANCH"
+composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader
+npm ci
+npm run build
+php artisan migrate --force
+[ -e public/storage ] || php artisan storage:link
+php artisan optimize
+php artisan queue:restart
+```
+
+`vhosty deploy <domain> --edit` changes it, `--show` prints it. It lives in
+`~/.vhosty/live/<domain>/deploy.sh`, not in the repo, so a pushed commit can't change
+what runs; a project with its own script can call that from here. It runs in the live
+copy with `bash -euo pipefail` and stops at the first failing line, which it names.
+It runs as the site's user, in its sandbox, so a package with bad install scripts is
+shut in too. `php` and `composer` use the site's PHP version. It gets `VHOSTY_DOMAIN`,
+`VHOSTY_BRANCH`, `VHOSTY_LIVE_DIR`, `VHOSTY_SITE`, and `VHOSTY_FIRST_DEPLOY=1` on the
+first run. Output goes to the screen and `~/.vhosty/logs/deploy-<domain>.log`. A live
+copy with uncommitted changes stops a deploy, so a fix made there isn't lost to the
+pull (`--force` deploys anyway). Deploys run in place.
+
+**Queues and the scheduler.** While a Laravel site is public, a timer runs its
+`schedule:run` each minute, and one with a real queue
+(`QUEUE_CONNECTION` other than `sync`) gets a worker service, `queue-<name>`:
+`vhosty logs queue-example-com`, `vhosty restart queue-example-com`. A staged copy runs
+neither, so it can't send mail or run jobs alongside the server it's replacing.
+
+**What it needs:** the domain on Cloudflare, and vhosty's Cloudflare token with
+**Account → Cloudflare Tunnel → Edit** and **Zone → DNS → Edit** for that domain. The
+first publish creates one tunnel for the machine, `vhosty-<hostname>`, downloads
+`cloudflared`, and runs it as the `cloudflared` service. On this machine it needs
+systemd, `nftables` and `sudo`.
+
+**How the public get in.** `cloudflared` sends every request to a second Caddy, `web`, on
+`127.0.0.1:48081`, which knows the published domains and nothing else: a request
+naming a dev site, a port or a proxy gets a 404 there, whatever `Host` it sends. It isn't
+the Caddy that serves your private names, has no credentials, and runs as a user of its
+own. PHP
+is told the visit was https and who the visitor is (from Cloudflare's
+`CF-Connecting-IP`), so Laravel builds the right links and sees real addresses with no
+trusted-proxy setup.
+
+Moving files the old server holds (uploads in `storage/app`) is up to you:
+
+```bash
+ssh forge@old-server 'tar -C example.com/storage/app -cf - .' | vhosty run example.com tar -C storage/app -xf -
+```
+
+`vhosty services backup` covers live copies too: `backups/live/<domain>/` has a site's
+Postgres and Redis, and `backups/live/mysql-8-4/` (say) the MySQL server they share, with
+a dump per database.
+
+#### What a hacked site can reach
+
+Say an attacker can run any command they like in a published app. Then they have:
+
+- that site's own files, `.env`, database and Redis, and the keys in that `.env`
+- the internet (IPv4), as the app needs it for APIs and mail
+
+and not:
+
+- **your files.** The sandbox has no home folder in it, nor `/mnt`, `/opt`, `/var`, the
+  other live copies, or the Docker socket; only the system's programs, read-only, and
+  the site. `sudo` and other ways to more rights are off
+- **this machine's services, your network and your tailnet.** A firewall (nftables) goes
+  by the site's user: on this machine, only its own database and Redis
+- **its own code.** The running site can write to `storage` (or `var`, `cache`, `tmp`, in
+  an app that isn't Laravel) and nowhere else, and a PHP file uploaded there is never run
+  by visiting it. An app that takes uploads elsewhere says so when it's published:
+  `--writable public/uploads`. Only deploys change code
+
+Live copies on MySQL share a server, where each has a login that sees its own database
+and nothing else, and at most 30 connections. A site that overloads that server slows or
+stops the others on it, and a hole in MySQL itself could open their databases to it.
+Those on Postgres or sqlite share nothing.
+
+If the firewall's rules can't be loaded, the sites don't start. What this means for the
+apps you publish:
+
+- one that uses other services on this machine (Meilisearch, S3 storage, another site's
+  API by its private name) can't reach them from its live copy
+- Octane is for dev sites; live copies run on PHP-FPM
+- a deploy that installs private packages needs its credentials in the live copy:
+  `vhosty run <domain> composer config --global ...`
+
+If a site is hacked, don't clean it, replace it: `vhosty unpublish <domain> --delete`,
+change every key its `.env` had, fix the hole, and publish again. (Laravel keeps compiled
+views in `storage`, so something can be left behind there.)
+
+It isn't a separate computer: every site shares this machine's Linux kernel, and a hole in
+that could get past all of it. So keep the system updated, and publish sites you keep
+updated too.
+
 ### PHP versions
 
 ```bash
@@ -863,7 +1023,7 @@ set `VHOSTY_UPDATE_CHECK=0` to turn that off.
 | `vhosty logs` / `vhosty tail` | Recent logs, or follow them live. `vhosty logs rotate` compresses big ones |
 | `vhosty doctor [--fix]` | Check Tailscale, DNS, the certificate, config, proxies, sites or the server forwarded to, services, and a live HTTPS request. `--fix` repairs what it can, asking first |
 | `vhosty dns sync` | Re-point `*.domain` at this machine, for when its Tailscale IP changes |
-| `vhosty update [self\|caddy\|php [version]]` | Update vhosty to the latest release, re-download Caddy, and upgrade PHP (apt on Linux, Homebrew on macOS). See [Updating](#updating) |
+| `vhosty update [self\|caddy\|php [version]\|cloudflared]` | Update vhosty to the latest release, re-download Caddy (and `cloudflared`, if you [publish](#publishing)), and upgrade PHP (apt on Linux, Homebrew on macOS). See [Updating](#updating) |
 | `vhosty edit [config\|php\|env]` | Edit the settings, PHP settings, or the token, then apply them |
 | `vhosty rebuild` | Regenerate the config and reload the services |
 
@@ -892,7 +1052,13 @@ With [sites](#sites):
 ├── sites/<name>.conf      one per site with a link, pin, settings, or extensions
 ├── worktrees/<site>/      git worktrees from `vhosty worktree add`
 ├── proxies/<name>.conf    one per named proxy (vhosty proxy): its port, and host if not here
+├── live/<domain>/         one per published domain: live.conf, deploy.sh, repo.git, dns-old (the records it
+│                          replaced), services (its Postgres and Redis: compose.yaml, .env)
+├── live-mysql/<image>/    the MySQL server live copies share: compose.yaml, .env
+├── public/                generated: what rebuild installs in /etc/vhosty and /etc/systemd/system for them
+├── live/tunnel.conf       this machine's Cloudflare tunnel
 ├── .env                   DNS provider credentials (mode 600)
+├── tunnel.env             the tunnel's token, for cloudflared only (mode 600)
 ├── Caddyfile              generated
 ├── error.html             generated: the page for "no site", and PHP or a dev server down
 ├── php/<version>/         generated PHP-FPM config, one per version
@@ -967,6 +1133,7 @@ extensions), in case the folder comes back. `vhosty prune` lists and removes the
 - Only devices on your tailnet can connect. Anyone who joins your tailnet, or that you share the machine with, can reach every name: proxies and ports included. Use Tailscale's access controls to restrict that (below).
 - [Mailpit](#catching-mail)'s page has no login: anyone who can reach your sites can read the mail it caught.
 - Laravel's debug pages (`APP_DEBUG=true`) show environment details, such as database passwords and API keys, to anyone who can load them. That's fine when only you can reach the machine; if others can, limit access (below) or turn debug off.
+- [Published](#publishing) sites are on the internet. Each runs as a Linux user of its own in a sandbox, so a hole in one reaches that site's data and keys, not your files, network or tailnet: [what a hacked site can reach](#what-a-hacked-site-can-reach). `vhosty doctor` warns if a live copy turns `APP_DEBUG` back on.
 
 To let only yourself reach the machine, tag the machine and grant HTTPS to it
 in your [tailnet policy](https://tailscale.com/kb/1324/grants). Tag it with

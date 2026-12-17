@@ -12,7 +12,7 @@
 
 set -euo pipefail
 
-VHOSTY_VERSION="0.10.0"
+VHOSTY_VERSION="0.11.0"
 VHOSTY_REPO="${VHOSTY_REPO:-vhostyhq/vhosty}"   # where `vhosty update self` gets releases
 
 # ---------------------------------------------------------------------------
@@ -47,6 +47,18 @@ APPLIED_STAMP="$RUN_DIR/applied"   # fingerprint of the config the services last
 SERVE_FALLBACK="$VHOSTY_DIR/serve-fallback"   # Linux: Serve isn't set up yet, Caddy listens as older vhosty did
 BACKUP_STAMP="$RUN_DIR/last-services-backup"   # "epoch folder" of the last services backup
 PHP_SHIM="$BIN_DIR/php"
+# vhosty publish: live copies of sites on public domains, through a Cloudflare Tunnel
+LIVE_MYSQL_DIR="$VHOSTY_DIR/live-mysql"   # the live copies' MySQL server: compose.yaml and .env, per image
+LIVE_CONF_DIR="$VHOSTY_DIR/live"   # <domain>/live.conf, deploy.sh, repo.git...: vhosty's side of each
+SRV_DIR="${VHOSTY_SRV_DIR:-/srv/vhosty}"   # the live copies, each its own Linux user's
+ETC_DIR="${VHOSTY_ETC_DIR:-/etc/vhosty}"   # the config of what the public can reach, root's
+LIB_DIR="${VHOSTY_LIB_DIR:-/usr/local/lib/vhosty}"   # root's copies of caddy and cloudflared, for it
+SYS_UNIT_DIR="${VHOSTY_SYS_UNIT_DIR:-/etc/systemd/system}"
+PUBLIC_DIR="$VHOSTY_DIR/public"   # what a rebuild wants in ETC_DIR and SYS_UNIT_DIR
+CLOUDFLARED_BIN="$BIN_DIR/cloudflared"
+TUNNEL_ENV="$VHOSTY_DIR/tunnel.env"   # the tunnel's token, for cloudflared alone (Caddy reads .env)
+PUBLIC_PORT="${VHOSTY_PUBLIC_PORT:-48081}"   # the public's Caddy; only cloudflared connects
+PREVIEW_PORT="${VHOSTY_PREVIEW_PORT:-48082}"   # the same Caddy, for your own to pass private names to
 
 # Installed with `vhosty php install` (Linux: phpX.Y-<name> apt packages)
 PHP_PACKAGES="cli fpm common mysql pgsql sqlite3 redis mbstring xml curl zip bcmath intl gd readline igbinary soap"
@@ -588,7 +600,7 @@ EOF
 mode_refuse() {
   local hint
   case "$1" in
-    park|unpark|parked|link|unlink|links|site|info|isolate|unisolate|isolated|php|ini|ext|exts|extension|extensions|octane|worktree) ;;
+    park|unpark|parked|link|unlink|links|site|info|isolate|unisolate|isolated|php|ini|ext|exts|extension|extensions|octane|worktree|publish|deploy|run) ;;
     *) return 0 ;;
   esac
   if forward_mode; then
@@ -1327,6 +1339,12 @@ valid_ini_key() { printf '%s' "$1" | grep -qE '^[A-Za-z0-9_.-]+$' || die "'$1' i
 # Sites with their own PHP settings get their own FPM pool and socket
 site_sock() { echo "$RUN_DIR/site-$1.sock"; }
 
+site_php_sock() { # site_php_sock NAME, after site_load: the socket its PHP requests go to
+  if [ -n "$SITE_LIVE" ]; then echo "/run/vhosty/$1/php.sock"   # its own PHP-FPM (vhosty publish)
+  elif [ -n "$SITE_INI" ]; then site_sock "$1"
+  else fpm_sock "$(site_php)"; fi
+}
+
 # ---------------------------------------------------------------------------
 # Sites: ~/.vhosty/sites/<name>.conf, one per site that differs from the
 # defaults (linked, PHP version pinned, PHP settings). Nothing is stored in
@@ -1349,8 +1367,8 @@ site_names() {
   done
 }
 
-site_load() { # sets SITE_PATH SITE_LINKED SITE_PHP SITE_INI SITE_EXT SITE_OCTANE SITE_OCTANE_WORKERS, and SITE_WT_*
-  SITE_PATH=""; SITE_LINKED="no"; SITE_PHP=""; SITE_INI=""; SITE_EXT=""; SITE_OCTANE=""; SITE_OCTANE_WORKERS=""
+site_load() { # sets SITE_PATH SITE_LINKED SITE_PHP SITE_INI SITE_EXT SITE_OCTANE SITE_OCTANE_WORKERS SITE_LIVE, and SITE_WT_*
+  SITE_PATH=""; SITE_LINKED="no"; SITE_PHP=""; SITE_INI=""; SITE_EXT=""; SITE_OCTANE=""; SITE_OCTANE_WORKERS=""; SITE_LIVE=""
   SITE_WT_KIND=""; SITE_WT_PARENT=""; SITE_WT_REPO=""; SITE_WT_BRANCH=""; SITE_WT_ALIAS=""; SITE_WT_DB_KIND=""; SITE_WT_DB_SERVICE=""; SITE_WT_DB_NAME=""; SITE_WT_DB_SHARED=""; SITE_WT_REAL=""
   # shellcheck disable=SC1090
   if [ -f "$(site_file "$1")" ]; then . "$(site_file "$1")"; fi
@@ -1377,6 +1395,8 @@ site_save() {
     printf 'SITE_EXT=%q\n' "$SITE_EXT"
     printf 'SITE_OCTANE=%q\n' "$SITE_OCTANE"
     printf 'SITE_OCTANE_WORKERS=%q\n' "$SITE_OCTANE_WORKERS"
+    # The live copy of a published domain (vhosty publish): its private name
+    [ -z "$SITE_LIVE" ] || printf 'SITE_LIVE=%q\n' "$SITE_LIVE"
     if [ -n "$SITE_WT_KIND" ]; then
       printf 'SITE_WT_KIND=%q\n' "$SITE_WT_KIND"
       printf 'SITE_WT_PARENT=%q\n' "$SITE_WT_PARENT"
@@ -1683,7 +1703,19 @@ caddy_sites() { # caddy_sites "CASE_SITES"
       printf '\n\t# Site: %s (skipped: its folder is gone, or no longer parked)\n' "$name"
       continue
     fi
-    if php_enabled && [ -n "$SITE_OCTANE" ]; then
+    if [ -n "$SITE_LIVE" ]; then
+      # The public's Caddy serves it: this one runs as you, and would follow a
+      # link the site made to any file of yours
+      cat <<EOF
+
+	# Site: $name → the live copy of $SITE_LIVE
+	@site_$name host $name.$VHOSTY_DOMAIN
+	handle @site_$name {
+		vars vhosty_kind live
+		reverse_proxy 127.0.0.1:$PREVIEW_PORT
+	}
+EOF
+    elif php_enabled && [ -n "$SITE_OCTANE" ]; then
       cat <<EOF
 
 	# Site: $name → $dir (Laravel Octane, on port $SITE_OCTANE)
@@ -1695,8 +1727,7 @@ caddy_sites() { # caddy_sites "CASE_SITES"
 EOF
     elif php_enabled && { [ -f "$dir/public/index.php" ] || [ ! -f "$dir/index.html" ]; }; then
       v="$(site_php)"
-      sock="$(fpm_sock "$v")"
-      [ -z "$SITE_INI" ] || sock="$(site_sock "$name")"
+      sock="$(site_php_sock "$name")"
       cat <<EOF
 
 	# Site: $name → $dir (PHP $v$([ -z "$SITE_INI" ] || echo ", own settings"))
@@ -1974,7 +2005,7 @@ EOF
     # site, so settings can't leak between sites. Idle pools have no workers.
     for name in $(site_names); do
       site_folder "$name" >/dev/null || continue
-      [ -n "$SITE_INI" ] && [ "$(site_php)" = "$v" ] || continue
+      [ -z "$SITE_LIVE" ] && [ -n "$SITE_INI" ] && [ "$(site_php)" = "$v" ] || continue
       cat <<EOF
 
 [site-$name]
@@ -2128,6 +2159,12 @@ summary { cursor: pointer; }
 <pre>vhosty status
 vhosty restart octane-{{html $label}}
 vhosty logs octane-{{html $label}}</pre>
+{{- else if and (eq $kind "live") (ne $status "504")}}
+<h1>The live copy isn't answering</h1>
+<p class="muted">Caddy couldn't reach what serves the live copies of published sites, for <strong>{{html .Host}}</strong>.</p>
+<pre>vhosty status
+vhosty restart web
+vhosty logs web</pre>
 {{- else if and (eq $kind "proxy") (ne $status "504")}}
 {{- $port := placeholder "http.vars.vhosty_proxy_port"}}
 {{- $target := placeholder "http.vars.vhosty_proxy_target"}}
@@ -2214,6 +2251,12 @@ EOF
 # Everything is written in here, so it reads no files: it runs on every
 # php call. VHOSTY_PHP_VERSION=8.4 php ...  overrides the version.
 SHIM
+    ! is_linux || cat <<SHIM
+# Never a published site's code as you: it has a user of its own
+case "\$PWD/" in
+  $(printf '%q' "$SRV_DIR")/*/*) d="\${PWD#$(printf '%q' "$SRV_DIR")/}"; echo "vhosty: a live copy's code runs as its own user, not as you: vhosty run \${d%%/*} php ..." >&2; exit 1 ;;
+esac
+SHIM
     printf 'def=%s\nv=$def site=()\n' "$(printf '%q' "$def")"
     printf 'case "$PWD/" in\n%s\nesac\n' "$branches"
     printf 'shim=%s\n' "$(printf '%q' "$PHP_SHIM")"
@@ -2265,6 +2308,7 @@ write_configs() {
   for v in $(php_versions_in_use); do write_fpm_conf "$v"; done
   write_octane_confs
   if php_enabled; then write_shim; else rm -f "$PHP_SHIM"; fi
+  write_public_configs
 }
 
 # ---------------------------------------------------------------------------
@@ -2278,6 +2322,13 @@ svc_all() { # PHP first, so Caddy starts with its upstreams ready
   for v in $(php_versions_in_use); do printf 'php-%s\n' "$v"; done
   for s in $(octane_sites); do printf 'octane-%s\n' "$s"; done
   echo caddy
+  # Published sites (vhosty publish, Linux only): live copies' PHP, the
+  # public's own Caddy, the tunnel, and queue workers
+  is_linux && [ -n "$(live_ready)" ] || return 0
+  for s in $(live_php_names); do printf 'live-%s\n' "$s"; done
+  echo web
+  [ -z "$(live_public)" ] || echo cloudflared
+  for s in $(live_queue_names); do printf 'queue-%s\n' "$s"; done
 }
 
 # Turns a user argument (caddy, php, php-8.5, php@8.5, 8.5, all) into service names
@@ -2301,11 +2352,30 @@ svc_resolve() {
         *" ${a#octane-} "*) echo "$a" ;;
         *) die "'${a#octane-}' doesn't run on Octane. Turn it on with: vhosty octane on ${a#octane-}" ;;
       esac ;;
-    *) die "Unknown service '$a' (use caddy, php, php-8.x, octane, octane-<site>, or all)" ;;
+    web)
+      [ -n "$(live_ready)" ] || die "No live copies, so the Caddy that serves them doesn't run. See: vhosty published"
+      echo web ;;
+    live-*)
+      case " $(live_php_names | tr '\n' ' ') " in
+        *" ${a#live-} "*) echo "$a" ;;
+        *) die "'${a#live-}' isn't a live copy that runs PHP. See: vhosty published" ;;
+      esac ;;
+    cloudflared|tunnel)
+      [ -n "$(live_public)" ] || die "Nothing is published, so cloudflared doesn't run. See: vhosty published"
+      echo cloudflared ;;
+    queue)
+      [ -n "$(live_queue_names)" ] || die "No published site runs a queue worker. See: vhosty published"
+      for v in $(live_queue_names); do echo "queue-$v"; done ;;
+    queue-*)
+      case " $(live_queue_names | tr '\n' ' ') " in
+        *" ${a#queue-} "*) echo "$a" ;;
+        *) die "'${a#queue-}' has no queue worker: only published live copies with a queue do. See: vhosty published" ;;
+      esac ;;
+    *) die "Unknown service '$a' (use caddy, php, php-8.x, octane, octane-<site>, web, live-<site>, cloudflared, queue-<site>, or all)" ;;
   esac
 }
 
-svc_log() { case "$1" in caddy) echo "$CADDY_LOG" ;; php-*) fpm_log "${1#php-}" ;; octane-*) echo "$LOG_DIR/$1.log" ;; esac; }
+svc_log() { case "$1" in caddy) echo "$CADDY_LOG" ;; php-*) fpm_log "${1#php-}" ;; octane-*|queue-*|live-*|web|cloudflared) echo "$LOG_DIR/$1.log" ;; esac; }
 
 svc_cmd() { # the command line that runs a service
   case "$1" in
@@ -2317,7 +2387,18 @@ svc_cmd() { # the command line that runs a service
 
 # --- Linux: systemd user units ---------------------------------------------
 sd() { systemctl --user "$@"; }
-unit_of() { case "$1" in caddy) echo vhosty-caddy.service ;; php-*) echo "vhosty-php@${1#php-}.service" ;; octane-*) echo "vhosty-$1.service" ;; esac; }
+# What serves published sites isn't yours: system services, as users of their
+# own. Anyone may ask how they are; changing them takes root.
+svc_public() { case "$1" in web|cloudflared|live-*|queue-*) return 0 ;; esac; return 1; }
+svc_ctl() { # svc_ctl SERVICE ARGS...: systemctl, for where that service runs
+  local s="$1"; shift
+  if svc_public "$s"; then as_root systemctl "$@"; else sd "$@"; fi
+}
+svc_show() { # svc_show SERVICE PROPERTY
+  if svc_public "$1"; then systemctl show -p "$2" --value "$(unit_of "$1")" 2>/dev/null || true
+  else sd show -p "$2" --value "$(unit_of "$1")" 2>/dev/null || true; fi
+}
+unit_of() { case "$1" in caddy) echo vhosty-caddy.service ;; php-*) echo "vhosty-php@${1#php-}.service" ;; octane-*|queue-*|live-*|web|cloudflared) echo "vhosty-$1.service" ;; esac; }
 
 # One unit per site, not a template: each has its own folder and command line.
 # With no ExecReload, a reload restarts it, so a rebuild picks up a new PHP pin.
@@ -2555,7 +2636,7 @@ svc_running() { [ "$(svc_state "$1")" = "running" ]; }
 svc_state() { # running | stopped | failed | ...
   local s
   if is_linux; then
-    s="$(sd show -p ActiveState --value "$(unit_of "$1")" 2>/dev/null || true)"
+    s="$(svc_show "$1" ActiveState)"
     case "$s" in active|reloading) echo running ;; inactive|"") echo stopped ;; *) echo "$s" ;; esac
   else
     s="$(launchd_field "$1" state)"
@@ -2564,23 +2645,23 @@ svc_state() { # running | stopped | failed | ...
 }
 
 svc_pid() {
-  if is_linux; then sd show -p MainPID --value "$(unit_of "$1")" 2>/dev/null || true
+  if is_linux; then svc_show "$1" MainPID
   else launchd_field "$1" pid; fi
 }
 
 svc_start() {
-  if is_linux; then sd enable --now --quiet "$(unit_of "$1")"
+  if is_linux; then svc_ctl "$1" enable --now --quiet "$(unit_of "$1")"
   elif is_loaded "$1"; then sudo launchctl kickstart "system/$(label_of "$1")"
   else sudo launchctl bootstrap system "$(plist_for "$1")"; fi
 }
 
 svc_stop() {
-  if is_linux; then sd stop "$(unit_of "$1")"
+  if is_linux; then svc_ctl "$1" stop "$(unit_of "$1")"
   elif is_loaded "$1"; then sudo launchctl bootout "system/$(label_of "$1")" 2>/dev/null || true; fi
 }
 
 svc_restart() {
-  if is_linux; then sd enable --quiet "$(unit_of "$1")"; sd restart "$(unit_of "$1")"
+  if is_linux; then svc_ctl "$1" enable --quiet "$(unit_of "$1")"; svc_ctl "$1" restart "$(unit_of "$1")"
   elif is_loaded "$1"; then sudo launchctl kickstart -k "system/$(label_of "$1")"
   else sudo launchctl bootstrap system "$(plist_for "$1")"; fi
 }
@@ -2640,6 +2721,7 @@ svc_sync() {
 svc_apply() {
   local s
   for s in $(svc_all); do
+    ! svc_public "$s" || continue   # public_sync's, which leaves alone what hasn't changed
     if svc_running "$s"; then svc_reload "$s"; ok "reloaded $s"
     else svc_start "$s"; ok "started $s"; fi
   done
@@ -2669,11 +2751,12 @@ config_in_sync() {
   local real_octane="$OCTANE_CONF_DIR"
   make_tmp tmp -d
   # The shim has its own path written in, so only its output moves
-  ( CADDYFILE="$tmp/Caddyfile"; PHP_CONF_DIR="$tmp/php"; SHIM_OUT="$tmp/php-shim"; OCTANE_CONF_DIR="$tmp/octane"
+  ( PUBLIC_DIR="$tmp/public"; CADDYFILE="$tmp/Caddyfile"; PHP_CONF_DIR="$tmp/php"; SHIM_OUT="$tmp/php-shim"; OCTANE_CONF_DIR="$tmp/octane"
     write_error_page() { error_page_html >"$tmp/error.html"; }
     write_configs ) >/dev/null 2>&1 || rc=1
   cmp -s "$tmp/Caddyfile" "$CADDYFILE" || rc=1
   cmp -s "$tmp/error.html" "$ERROR_PAGE" || rc=1
+  if [ -d "$tmp/public" ] || [ -d "$PUBLIC_DIR" ]; then diff -r "$tmp/public" "$PUBLIC_DIR" >/dev/null 2>&1 || rc=1; fi
   if php_enabled; then cmp -s "$tmp/php-shim" "$PHP_SHIM" || rc=1; fi
   for v in $(php_versions_in_use); do cmp -s "$tmp/php/$v/php-fpm.conf" "$(fpm_conf "$v")" || rc=1; done
   mkdir -p "$tmp/octane"
@@ -3292,6 +3375,7 @@ cmd_unlink() {
   site_load "$name"
   [ "$SITE_LINKED" = "yes" ] || die "'$name' isn't linked. Run: vhosty links"
   [ -z "$SITE_WT_KIND" ] || die "'$name' is a worktree site, with more to it than a link. Run: vhosty worktree remove $name"
+  [ -z "$SITE_LIVE" ] || die "'$name' is the live copy of $SITE_LIVE. To take that off the internet: vhosty unpublish $SITE_LIVE (--delete removes the copy too)"
   parked="$(parked_dir_for "$name" || true)"
   if [ -f "$(site_file "$name").parked" ]; then
     # The parked site's settings, set aside by `vhosty link`
@@ -3345,8 +3429,9 @@ cmd_site() {
   if [ -n "$SITE_PHP" ] && ! php_is_installed "$SITE_PHP"; then v="$v ${R}(pinned $SITE_PHP isn't installed)${N}"
   elif [ -n "$SITE_PHP" ]; then v="$v (pinned)"
   else v="$v (default)"; fi
-  if [ -n "$SITE_INI" ]; then settings="own, on top of global"; sock="$(site_sock "$name")"
-  else settings="global"; sock="$(fpm_sock "$(site_php)")"; fi
+  if [ -n "$SITE_INI" ]; then settings="own, on top of global"; else settings="global"; fi
+  sock="$(site_php_sock "$name")"
+  [ -z "$SITE_LIVE" ] || source="live copy of https://$SITE_LIVE (vhosty published)"
 
   printf "%s%s%s  https://%s.%s\n" "$B" "$name" "$N" "$name" "$VHOSTY_DOMAIN"
   printf "  %-10s %s\n" "Folder" "$dir" "Source" "$source" "Serves" "$kind"
@@ -3396,6 +3481,7 @@ cmd_rebuild() {
     info "$CONFIG_FILE: $CONFIG_OLD"
     CONFIG_OLD=""
   fi
+  live_refuse_unmoved
   rm -f "$SERVE_FALLBACK"   # tries Serve again
   ! php_enabled || brew_link_clis
   link_vh
@@ -3407,6 +3493,7 @@ cmd_rebuild() {
     serve_ok || serve_allow_user
     svc_sync
     svc_apply
+    public_sync   # after your own Caddy has let go of a live copy's port
     serve_on_or_fallback   # after Caddy has let go of 443, if an older vhosty had it
   fi
 }
@@ -3470,6 +3557,7 @@ cmd_status() {
     else bad "nothing listening on $SITE_OCTANE for $s (see: vhosty logs octane-$s)"; fi
   done
   proxy_checks
+  if [ -n "$(live_domains)" ]; then head_ "Published"; live_checks; fi
   echo
 }
 
@@ -3516,6 +3604,8 @@ cmd_octane_on() {
     *[!0-9]*|0*) die "--workers needs a number, 1 or more" ;;
   esac
   name="$(resolve_site "$arg")"
+  site_load "$name"
+  [ -z "$SITE_LIVE" ] || die "'$name' is the live copy of $SITE_LIVE. Live copies run on PHP-FPM, in a sandbox of their own; Octane is for dev sites."
   if [ -f "$(proxy_file "$name")" ]; then die "'$name' is a proxy. Remove it first (vhosty unproxy $name), or link the app under another name"; fi
   dir="$(site_dir "$name")" || die "No folder for '$name' in your parked folders. Run: vhosty sites"
   [ -d "$dir" ] || die "No folder for '$name' in your parked folders. Run: vhosty sites"
@@ -4673,7 +4763,7 @@ cmd_services_backup() { # [--to DIR]
 
   mv "$partial" "$out"
   mkdir -p "$RUN_DIR"
-  echo "$(date +%s) $out" >"$BACKUP_STAMP"
+  [ -n "${LIVE_BACKUP:-}" ] || echo "$(date +%s) $out" >"$BACKUP_STAMP"
 
   # Keep the newest VHOSTY_BACKUP_KEEP backups in this folder
   keep="${VHOSTY_BACKUP_KEEP:-7}"
@@ -4693,7 +4783,10 @@ EOF
   ok "saved $out ($(du -sh "$out" | cut -f1 | tr -d ' '), $(( $(date +%s) - t0 ))s)"
   [ "$pruned" = "0" ] || info "removed $pruned older backup(s); keeping $keep (VHOSTY_BACKUP_KEEP)"
   [ -z "$skipped" ] || warn "not backed up:$skipped"
+  [ -z "${LIVE_BACKUP:-}" ] || return 0
   info "It holds your keys and data: copy it somewhere off this machine."
+  # Published sites' own databases
+  live_backup "$root"
 }
 
 backup_status() { # for doctor
@@ -4760,7 +4853,7 @@ cmd_services_restore() { # <backup> [--into DIR] [--replace-config] [--yes]
     if [ ! -e "$dir/$(basename "$f")" ] || [ -n "$replace" ]; then cp -p "$f" "$dir/"; fi
   done
   VHOSTY_SERVICES_DIR="$dir"
-  save_config
+  case "$dir" in "$LIVE_CONF_DIR"/*|"$LIVE_MYSQL_DIR"/*) ;; *) save_config ;; esac   # a live copy's own aren't your docker services
   out="$(dc up --no-start --quiet-pull 2>&1)" || { printf '%s\n' "$out" >&2; die "Couldn't create the services in $dir"; }
   ok "services created from $dir/compose.yaml"
 
@@ -4785,7 +4878,10 @@ cmd_services_restore() { # <backup> [--into DIR] [--replace-config] [--yes]
     case "$type" in
       mysql)
         wait_db "$svc" mysql
-        gunzip -c "$src/$file" | mysql_in "$svc" '$C' || die "$svc: loading $target failed"
+        case "$dir" in
+          "$LIVE_MYSQL_DIR"/*) live_mysql_restore "$target" "$src/$file" || die "$svc: loading $target failed" ;;
+          *) gunzip -c "$src/$file" | mysql_in "$svc" '$C' || die "$svc: loading $target failed" ;;
+        esac
         ok "$svc: $target loaded" ;;
       postgres-roles)
         wait_db "$svc" postgres
@@ -5224,11 +5320,13 @@ EOF
 }
 
 cmd_logs() {
+  if log_arg_is_live "${1:-all}"; then live_logs "$1" -n "${2:-100}"; return; fi
   if log_arg_is_site "${1:-all}"; then site_logs "$1" "${2:-100}"; return 0; fi
   tail_logs "${1:-all}" -n "${2:-100}"
 }
 
 cmd_tail() {
+  if log_arg_is_live "${1:-all}"; then live_logs "$1" -n 30 -F; return; fi
   if log_arg_is_site "${1:-all}"; then site_tail "$1"; return 0; fi
   tail_logs "${1:-all}" -n 30 -f
 }
@@ -5249,6 +5347,27 @@ log_arg_is_site() {
   if site_log_known "$1"; then return 0; fi
   case "$err" in *"Unknown service"*) site_log_unknown "$1" ;; esac
   return 1
+}
+
+# A live copy's log is its own user's to read, so that's who reads it. The
+# terminal's codes are taken out: what's in there is the public's to choose.
+log_arg_is_live() {
+  local name
+  name="$(lower "$1")"
+  valid_name "$name" && [ -f "$(site_file "$name")" ] || return 1
+  site_load "$name"
+  [ -n "$SITE_LIVE" ]
+}
+
+live_logs() { # live_logs SITE TAIL-ARGS..., after log_arg_is_live
+  local n="${3:-}"
+  case "$n" in ""|*[!0-9]*) die "Usage: vhosty logs <site> [N] (N is a number of lines, not '$n')" ;; esac
+  live_load "$SITE_LIVE"
+  shift
+  # shellcheck disable=SC2016
+  live_run sh -c 'f="$(ls -t storage/logs/*.log 2>/dev/null | head -1)"
+    [ -n "$f" ] || { echo "vhosty: no log files in storage/logs" >&2; exit 1; }
+    echo "  $PWD/$f" >&2; exec tail "$@" "$f"' logs "$@" </dev/null | live_plain
 }
 
 # A site in vhosty's sense: it has a config, or a folder in a parked folder.
@@ -6039,6 +6158,7 @@ cmd_update() {
   case "$what" in
     self|vhosty) cmd_update_self "$@"; return ;;
     caddy) need_config; install_caddy ;;
+    cloudflared) need_config; install_cloudflared new ;;
     php|php-fpm)
       need_config
       mode_refuse php
@@ -6048,10 +6168,11 @@ cmd_update() {
     all)
       need_config
       install_caddy
+      [ ! -x "$CLOUDFLARED_BIN" ] || install_cloudflared new
       if php_enabled; then for v in $(php_versions_in_use); do update_php "$v"; done; fi ;;
-    *) die "Usage: vhosty update [self|caddy|php [8.x]]" ;;
+    *) die "Usage: vhosty update [self|caddy|cloudflared|php [8.x]]" ;;
   esac
-  if svc_installed; then cmd_restart all; fi
+  if svc_installed; then public_sync; cmd_restart all; fi
   # Last, since it hands over to the new version. Its errors are already shown.
   if [ "$what" = "all" ]; then ( cmd_update_self ) || true; fi
 }
@@ -6074,6 +6195,11 @@ EOF
     printf "                %s/vhosty-php@.service\n" "$UNIT_DIR"
     if [ -n "$(octane_sites)" ]; then printf "                %s/vhosty-octane-<site>.service\n" "$UNIT_DIR"; fi
     printf "                %s/vhosty-logs.timer (log rotation)\n" "$UNIT_DIR"
+    if [ -n "$(live_domains)" ]; then
+      printf "  Live copies   %s/<domain>/app\n" "$SRV_DIR"
+      printf "                %s/<domain> (deploy script, settings)\n" "$LIVE_CONF_DIR"
+      printf "                %s, %s/vhosty-*.service (what serves them)\n" "$ETC_DIR" "$SYS_UNIT_DIR"
+    fi
   else
     printf "  Services      %s\n" "$(plist_for caddy)"
     for s in $(svc_all); do [ "$s" = caddy ] || printf "                %s\n" "$(plist_for "$s")"; done
@@ -7779,6 +7905,2093 @@ worktree_gone_text() { # for the loaded site: says what's gone, and what's left
 }
 
 # ---------------------------------------------------------------------------
+# Publishing (vhosty publish): sites on public domains, through a Cloudflare
+# Tunnel. docs/publish-design.md has the reasoning.
+#
+# Nothing the public can reach runs as you. Each live copy has a Linux user of
+# its own (vhs-<name>), and everything in it, the deploy script included, runs
+# as that user in a sandbox that holds the copy, PHP and little else:
+#   /srv/vhosty/<domain>/      root's folder, with app (the live copy), data
+#                              (PHP sessions) and home (composer's and npm's
+#                              caches) in it, the site user's
+#   ~/.vhosty/live/<domain>/   vhosty's side: live.conf, deploy.sh, repo.git (the
+#                              code, fetched as you, which the copy pulls from),
+#                              dns-old (the records publishing replaced) and
+#                              services (its Postgres and Redis, in containers of
+#                              its own: the docker services let anyone on this
+#                              machine in as root, with no password)
+#   ~/.vhosty/live-mysql/      the MySQL server live copies share, one per image: a
+#                              database and a login each
+#   ~/.vhosty/public/          the system config that comes from it, written by
+#                              every rebuild. public_sync installs it, as root,
+#                              when it changed: /etc/vhosty and vhosty-* units
+#   vhosty-web                 the public's own Caddy, as its own user: no
+#                              credentials, and none of your sites in its config
+#   vhosty-cloudflared         the tunnel, as its own user too
+#   vhosty-firewall            nftables rules by user: a live copy reaches the
+#                              internet and its own database, not this machine's
+#                              other services, the LAN or the tailnet
+# Three rules keep it that way. vhosty never runs a live copy's code, git
+# included, as you or as root (live_run does, as the site's user). Root never
+# follows a path the site's user can change. And what the site can write is
+# opened inside the sandbox (ReadWritePaths), never mounted in from outside
+# (BindPaths), which would follow a link the site left there.
+#
+# A live copy is also a site, example-com.<domain>, for a private look: your
+# Caddy passes it on to the public one, so it never opens the copy's files.
+# Linux only, for now.
+# ---------------------------------------------------------------------------
+LIVE_COMMENT="vhosty publish"   # on the DNS records vhosty makes; the only ones it removes
+PUBLIC_MARK="# Generated by vhosty publish"   # first line of its system units; only those are removed
+
+valid_domain() {
+  [ ${#1} -le 253 ] && printf '%s' "$1" | grep -qE '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'
+}
+
+live_name() { printf '%s' "$1" | tr '.' '-'; }   # example.com → example-com, its private name
+live_dir_conf() { echo "$LIVE_CONF_DIR/$1"; }
+live_file() { echo "$LIVE_CONF_DIR/$1/live.conf"; }
+live_script() { echo "$LIVE_CONF_DIR/$1/deploy.sh"; }
+live_repo() { echo "$LIVE_CONF_DIR/$1/repo.git"; }
+live_dns_old() { echo "$LIVE_CONF_DIR/$1/dns-old"; }
+live_log() { echo "$LOG_DIR/deploy-$1.log"; }
+live_services_dir() { echo "$LIVE_CONF_DIR/$1/services"; }
+live_root() { echo "$SRV_DIR/$1"; }
+
+# The site's Linux user, at most 32 characters: vhs-example-com, or a shortened
+# name with a hash
+live_user_name() { # live_user_name NAME
+  if [ ${#1} -le 28 ]; then echo "vhs-$1"; else echo "vhs-$(printf '%s' "$1" | cut -c1-18)-$(worktree_hash "$1")"; fi
+}
+
+live_domains() {
+  local f d
+  for f in "$LIVE_CONF_DIR"/*/live.conf; do
+    [ -f "$f" ] || continue
+    d="${f%/live.conf}"; echo "${d##*/}"
+  done
+}
+
+LIVE_KEYS="LIVE_DOMAIN LIVE_NAME LIVE_USER LIVE_DIR LIVE_FROM LIVE_REPO LIVE_BRANCH LIVE_WWW LIVE_STATE LIVE_ZONE
+  LIVE_DB_KIND LIVE_DB_IMAGE LIVE_DB_NAME LIVE_DB_USER LIVE_DB_PORT LIVE_REDIS_PORT LIVE_WRITABLE
+  LIVE_QUEUE LIVE_APP_ENV LIVE_APP_DEBUG LIVE_DEPLOY_RESULT LIVE_DEPLOY_COMMIT LIVE_DEPLOY_AT"
+
+live_load() { # live_load DOMAIN: sets LIVE_*
+  local k
+  for k in $LIVE_KEYS; do printf -v "$k" '%s' ""; done
+  LIVE_WWW="no"
+  # shellcheck disable=SC1090
+  if [ -f "$(live_file "$1")" ]; then . "$(live_file "$1")"; fi
+}
+
+live_save() { # live_save DOMAIN, from the LIVE_* values
+  local k
+  mkdir -p "$(live_dir_conf "$1")"
+  chmod 700 "$(live_dir_conf "$1")"
+  {
+    echo "# vhosty live copy of a published site. Change with: vhosty publish, deploy, unpublish"
+    for k in $LIVE_KEYS; do printf '%s=%q\n' "$k" "${!k}"; done
+  } >"$(live_file "$1")"
+}
+
+# Live copies with a user of their own, whose folder is there
+live_ready() {
+  local d
+  for d in $(live_domains); do
+    live_load "$d"
+    [ -n "$LIVE_USER" ] && [ "$LIVE_STATE" != "deleting" ] && [ -d "$LIVE_DIR" ] && echo "$d"
+  done
+  return 0
+}
+
+# Published ones among them
+live_public() {
+  local d
+  for d in $(live_ready); do
+    live_load "$d"
+    [ "$LIVE_STATE" = "public" ] && echo "$d"
+  done
+  return 0
+}
+
+# A live copy made before they had users of their own (never in a release) runs
+# as you. Nothing is rebuilt while there's one, so it goes on as it was.
+live_refuse_unmoved() {
+  local d
+  for d in $(live_domains); do
+    live_load "$d"
+    [ -n "$LIVE_USER" ] || die "$d was published by an earlier vhosty, which ran it as you, with access to everything you have. This version won't touch it: move it to a user of its own first. (Nothing was changed, and it's still up.)"
+  done
+}
+
+# --- The sandbox ---------------------------------------------------------------
+as_root() {
+  if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+# The private ranges a live copy has no business in. The firewall says the same
+# with ports; this is systemd's own filter, in case something flushes nftables.
+SANDBOX_PRIVATE="10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10"
+
+# What all of them have: an empty filesystem with the system's programs in it,
+# read-only, and no way to more rights. No /home, /mnt, /opt, /var or /root.
+sandbox_base() { # sandbox_base USER
+  cat <<EOF
+User=$1
+Group=$1
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+TemporaryFileSystem=/:ro
+BindReadOnlyPaths=/usr -/bin -/sbin -/lib -/lib64 -/etc/alternatives -/etc/ld.so.cache -/etc/ssl -/etc/ca-certificates
+BindReadOnlyPaths=-/etc/passwd -/etc/group -/etc/nsswitch.conf -/etc/hosts -/etc/localtime -/etc/mime.types
+BindReadOnlyPaths=-$ETC_DIR/resolv.conf:/etc/resolv.conf -/run/systemd/notify
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+EOF
+}
+
+# The sandbox of a live copy, after live_load. run: what serves it (PHP, the
+# queue, the scheduler), where the code is read-only. deploy: what builds it.
+live_sandbox() { # live_sandbox run|deploy
+  local root w paths=""
+  root="$(live_root "$LIVE_DOMAIN")"
+  sandbox_base "$LIVE_USER"
+  cat <<EOF
+UMask=0022
+IPAddressDeny=$SANDBOX_PRIVATE$([ -n "$LIVE_DB_PORT$LIVE_REDIS_PORT" ] || echo " 127.0.0.0/8 ::1/128")
+BindReadOnlyPaths=-/etc/php -/etc/fonts -/etc/ImageMagick-6 -/etc/ImageMagick-7
+BindReadOnlyPaths=-$ETC_DIR/sites/$LIVE_NAME/bin:/opt/vhosty/php
+BindPaths=$root
+WorkingDirectory=$LIVE_DIR
+Environment=HOME=$root/home PATH=/opt/vhosty/php:/opt/vhosty/bin:/opt/vhosty/node/bin:/usr/local/bin:/usr/bin:/bin
+TasksMax=1000
+CPUWeight=50
+EOF
+  if [ "$1" = "run" ]; then
+    # Opened inside the sandbox, so a link left in their place leads nowhere
+    for w in $LIVE_WRITABLE; do paths="$paths -$LIVE_DIR/$w"; done
+    cat <<EOF
+MemoryMax=50%
+ReadOnlyPaths=$root
+ReadWritePaths=-$root/data$paths
+EOF
+  else
+    cat <<EOF
+MemoryMax=75%
+BindReadOnlyPaths=-$(live_repo "$LIVE_DOMAIN"):$root/repo.git -$(live_script "$LIVE_DOMAIN"):/opt/vhosty/deploy.sh
+Environment=GIT_CONFIG_GLOBAL=/opt/vhosty/php/gitconfig GIT_TERMINAL_PROMPT=0
+EOF
+    live_tools
+  fi
+}
+
+# Node, composer and the rest, when they're installed in your home folder, which
+# the sandbox doesn't have: mounted in, read-only, under /opt/vhosty
+live_tools() {
+  local t f dir
+  f="$(command -v node 2>/dev/null || true)"
+  case "$f" in /*) f="$(readlink -f "$f")" ;; *) f="" ;; esac
+  case "$f" in
+    ""|/usr/*|*[[:space:]:]*) ;;
+    */bin/node) dir="${f%/bin/node}"; echo "BindReadOnlyPaths=$dir:/opt/vhosty/node" ;;
+  esac
+  for t in composer pnpm yarn bun; do
+    f="$(command -v "$t" 2>/dev/null || true)"
+    case "$f" in /*) f="$(readlink -f "$f")" ;; *) continue ;; esac
+    case "$f" in /usr/*|*[[:space:]:]*) continue ;; esac
+    [ -z "${dir:-}" ] || case "$f" in "$dir"/*) continue ;; esac   # comes with Node's folder
+    echo "BindReadOnlyPaths=$f:/opt/vhosty/bin/$t"
+  done
+}
+
+# Every command run inside a live copy goes through here: as its user, in its
+# sandbox, with the firewall's rules for that user. Stdin goes to the command.
+live_run() { # live_run COMMAND [ARGS...], after live_load
+  local args words l unit rc=0
+  # With the firewall's rules in place, or not at all
+  args=(-p "Requires=vhosty-firewall.service" -p "After=vhosty-firewall.service")
+  while IFS= read -r l; do
+    [ -z "$l" ] || args+=(-p "$l")
+  done <<EOF
+$(live_sandbox deploy)
+EOF
+  if [ "${LIVE_TTY:-0}" = "1" ]; then args+=(--pty); else args+=(--pipe); fi
+  # Through env, which looks the command up in the sandbox: systemd-run would do
+  # that out here, and find another php. And systemd fills in $VARIABLES in a
+  # command line, unless they're doubled.
+  words=(/usr/bin/env --)
+  for l in "$@"; do words+=("${l//'$'/'$$'}"); done
+  unit="vhosty-run-$LIVE_NAME-$$-$RANDOM"
+  # Ctrl-C ends systemd-run, but not what it started
+  trap 'as_root systemctl stop "$unit" 2>/dev/null; trap - INT; kill -INT $$' INT
+  as_root systemd-run --quiet --wait --collect --unit="$unit" "${args[@]}" -- "${words[@]}" || rc=$?
+  trap - INT
+  return "$rc"
+}
+
+# Puts a file of yours in the live copy, only for its user to read
+live_put() { # live_put FILE PATH-IN-THE-COPY
+  live_run sh -euc 'umask 077; case "$1" in */*) mkdir -p "${1%/*}" ;; esac; cat >"$1.vhosty"; mv -f "$1.vhosty" "$1"' put "$2" <"$1"
+}
+
+# The site's user and folders. Root's hands stay on folders only root can change.
+live_make_home() { # after LIVE_USER and LIVE_DOMAIN are set
+  # shellcheck disable=SC2016
+  as_root sh -euc '
+    u="$1" srv="$2" root="$3"
+    PATH="$PATH:/usr/sbin:/sbin"
+    id -u "$u" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir "$root/home" --shell /usr/sbin/nologin "$u"
+    install -d -m 0711 "$srv" "$root"
+    install -d -m 0755 "$root/repo.git"
+    install -d -o "$u" -g "$u" -m 0711 "$root/app"
+    install -d -o "$u" -g "$u" -m 0700 "$root/home" "$root/data"
+  ' make "$LIVE_USER" "$SRV_DIR" "$(live_root "$LIVE_DOMAIN")" || die "Couldn't make the user $LIVE_USER and its folder"
+}
+
+live_is_laravel() { [ -f "$1/artisan" ]; }
+
+# PHP or static? By what's in the copy now; one that's still empty is neither
+live_is_php() { # after live_load
+  [ -f "$LIVE_DIR/public/index.php" ] || [ -f "$LIVE_DIR/artisan" ] || { [ ! -f "$LIVE_DIR/index.html" ] && [ -n "$LIVE_DEPLOY_AT" ]; }
+}
+
+# Does it run queued jobs? Laravel's sync and null queues don't need a worker.
+# DIR holds copies of what decides: .env and config/queue.php (see live_settle)
+live_has_queue() {
+  local q
+  live_is_laravel "$1" && [ -f "$1/.env" ] || return 1
+  q="$(worktree_env_get "$1/.env" QUEUE_CONNECTION)"
+  # Unset: the app's own default (Laravel 11 and later: database; before: sync)
+  [ -n "$q" ] || q="$(sed -n "s/.*env('QUEUE_CONNECTION', *'\([a-z]*\)').*/\1/p" "$1/config/queue.php" 2>/dev/null | head -1)"
+  case "$q" in ""|sync|null) return 1 ;; esac
+  return 0
+}
+
+# Live copies served by PHP, and public ones that run a queue worker or the
+# scheduler: their private names
+live_php_names() {
+  local d
+  php_enabled || return 0
+  for d in $(live_ready); do
+    live_load "$d"
+    if live_is_php; then echo "$LIVE_NAME"; fi
+  done
+  return 0
+}
+
+live_queue_names() {
+  local d
+  php_enabled || return 0
+  for d in $(live_public); do
+    live_load "$d"
+    if [ "$LIVE_QUEUE" = "yes" ]; then echo "$LIVE_NAME"; fi
+  done
+  return 0
+}
+
+live_schedule_names() {
+  local d
+  php_enabled || return 0
+  for d in $(live_public); do
+    live_load "$d"
+    if live_is_laravel "$LIVE_DIR"; then echo "$LIVE_NAME"; fi
+  done
+  return 0
+}
+
+# --- The public's own config: ~/.vhosty/public, installed by public_sync --------
+# Visitors used https to Cloudflare, so PHP is told that, with their address:
+# Laravel builds https links, and sees the visitor, with no trusted proxies
+public_php_block() { # public_php_block DIR SOCKET WRITABLE
+  local w urls=""
+  # Folders the site can write to that visitors can get at (Laravel links
+  # public/storage to one). What's in there is sent as a file and never run: an
+  # upload that's really a script stays an upload. Asking for a folder, or for
+  # something that isn't there, gets the app's own index.php, as elsewhere.
+  for w in $3; do
+    case "$w" in
+      storage) urls="$urls /storage/*" ;;
+      public/*) w="${w#public/}"; urls="$urls /${w%/}/*" ;;
+    esac
+  done
+  printf '\troot * "%s/public"\n' "$1"
+  if [ -n "$urls" ]; then
+    cat <<EOF
+	@written path$urls
+	handle @written {
+		@script path_regexp (?i)\.(php[0-9]?|phtml|phar)(/|$)
+		respond @script 404
+		php_fastcgi "unix/$2" {
+			try_files {path} /index.php
+$(public_php_env | sed 's/^/	/')
+		}
+		file_server
+	}
+EOF
+  fi
+  cat <<EOF
+	handle {
+		php_fastcgi "unix/$2" {
+$(public_php_env | sed 's/^/	/')
+		}
+		file_server
+	}
+EOF
+}
+
+public_php_env() {
+  cat <<'EOF'
+		env HTTPS on
+		env SERVER_PORT 443
+		env REQUEST_SCHEME https
+		env REMOTE_ADDR {client_ip}
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Port 443
+EOF
+}
+
+# How a live copy is served, after live_load: the same for the public and for
+# the private look at it
+public_site_block() {
+  if live_is_php; then
+    if php_enabled; then
+      public_php_block "$LIVE_DIR" "/run/vhosty/$LIVE_NAME/php.sock" "$LIVE_WRITABLE"
+    else
+      # PHP is off (or sites are): served as files, this would hand out the
+      # code, the database file and the logs
+      printf '\trespond "This site is down for maintenance." 503\n'
+    fi
+  elif [ -f "$LIVE_DIR/index.html" ]; then
+    printf '\troot * "%s"\n' "$LIVE_DIR"
+    static_hide "dot_public" | sed 's/^\t//'
+    printf '\n\tfile_server\n'
+  else
+    printf '\trespond "Nothing is deployed here yet." 503\n'
+  fi
+}
+
+# The public Caddy's whole config. PUBLIC_PORT is cloudflared's: the published
+# domains, then a 404 for anything else. PREVIEW_PORT is your own Caddy's, for
+# the private names. A request naming a dev site, a port or a proxy lands on a
+# 404: none of them are in this Caddy.
+write_public_caddyfile() { # write_public_caddyfile FILE
+  local d
+  {
+    cat <<EOF
+$PUBLIC_MARK. Don't edit: vhosty rebuild rewrites it
+{
+	auto_https off
+	admin "unix//run/vhosty/web/admin.sock|0600"
+	# Only cloudflared connects, from 127.0.0.1, and Cloudflare says who the
+	# visitor is
+	servers 127.0.0.1:$PUBLIC_PORT {
+		trusted_proxies static 127.0.0.1/32
+		client_ip_headers Cf-Connecting-Ip
+	}
+	servers 127.0.0.1:$PREVIEW_PORT {
+		trusted_proxies static 127.0.0.1/32
+	}
+}
+EOF
+    for d in $(live_public); do
+      live_load "$d"
+      printf '\n# https://%s (vhosty unpublish %s)\nhttp://%s:%s {\n\tbind 127.0.0.1\n' "$d" "$d" "$d" "$PUBLIC_PORT"
+      public_site_block
+      printf '}\n'
+      if [ "$LIVE_WWW" = "yes" ]; then
+        printf '\nhttp://www.%s:%s {\n\tbind 127.0.0.1\n\tredir https://%s{uri} permanent\n}\n' "$d" "$PUBLIC_PORT" "$d"
+      fi
+    done
+    cat <<EOF
+
+http://:$PUBLIC_PORT {
+	bind 127.0.0.1
+	respond "vhosty: nothing is published at {host}" 404
+}
+
+# The private look at each live copy, staged or public
+EOF
+    for d in $(live_ready); do
+      live_load "$d"
+      printf '\nhttp://%s.%s:%s {\n\tbind 127.0.0.1\n' "$LIVE_NAME" "$VHOSTY_DOMAIN" "$PREVIEW_PORT"
+      public_site_block
+      printf '}\n'
+    done
+    printf '\nhttp://:%s {\n\tbind 127.0.0.1\n\trespond "vhosty: no live copy at {host}" 404\n}\n' "$PREVIEW_PORT"
+  } >"$1"
+}
+
+# A live copy's PHP-FPM: its own master, no root in it, run as the site's user
+write_live_fpm() { # write_live_fpm FILE, after live_load and site_load
+  local kv
+  {
+    cat <<EOF
+; Generated by vhosty publish
+[global]
+error_log = /proc/self/fd/2
+daemonize = no
+
+[live]
+listen = /run/vhosty/$LIVE_NAME/php.sock
+listen.mode = 0600
+listen.acl_users = vhosty-web
+pm = ondemand
+pm.max_children = 10
+pm.process_idle_timeout = 60s
+catch_workers_output = yes
+decorate_workers_output = no
+clear_env = yes
+env[HOME] = $(live_root "$LIVE_DOMAIN")/data
+env[PATH] = /opt/vhosty/php:/usr/local/bin:/usr/bin:/bin
+php_value[session.save_path] = $(live_root "$LIVE_DOMAIN")/data
+php_value[session.gc_probability] = 1
+EOF
+    { ini_pairs "$PHP_INI"; printf '%s\n' "$SITE_INI"; } | ini_merge | while IFS= read -r kv; do
+      printf 'php_value[%s] = %s\n' "${kv%%=*}" "${kv#*=}"
+    done
+  } >"$1"
+}
+
+# php in its sandbox: the site's version and settings, as the web gets them
+write_live_php() { # write_live_php FILE, after live_load and site_load
+  local kv opts=""
+  while IFS= read -r kv; do
+    [ -z "$kv" ] || opts="$opts -d $(printf '%q' "$kv")"
+  done <<EOF
+$({ ini_pairs "$PHP_INI"; printf '%s\n' "$SITE_INI"; } | ini_merge)
+EOF
+  printf '#!/bin/bash\n%s\nexec %s%s "$@"\n' "$PUBLIC_MARK" "$(php_cli "$(site_php)")" "$opts" >"$1"
+  chmod 755 "$1"
+}
+
+# nftables, by user. Replies always pass; new connections only where each needs.
+# The addresses are checked as they were asked for (ct original), as Docker can
+# rewrite 127.0.0.1 to a container's.
+write_public_firewall() { # write_public_firewall FILE
+  local d c ports
+  {
+    cat <<EOF
+$PUBLIC_MARK: what published sites may connect to
+table inet vhosty
+delete table inet vhosty
+table inet vhosty {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta skuid "vhosty-web" goto to_web
+		meta skuid "vhosty-tunnel" goto to_tunnel
+EOF
+    for d in $(live_ready); do
+      live_load "$d"
+      printf '\t\tmeta skuid "%s" goto site_%s\n' "$LIVE_USER" "$(printf '%s' "$LIVE_NAME" | tr '-' '_')"
+    done
+    cat <<EOF
+	}
+	# The public's Caddy only answers
+	chain to_web {
+		ct state established,related accept
+		reject with icmpx admin-prohibited
+	}
+	# cloudflared: Cloudflare, and the public's Caddy
+	chain to_tunnel {
+		ct state established,related accept
+		meta l4proto tcp ct original ip daddr 127.0.0.1 ct original proto-dst $PUBLIC_PORT accept
+		goto to_internet
+	}
+EOF
+    for d in $(live_ready); do
+      live_load "$d"
+      c="site_$(printf '%s' "$LIVE_NAME" | tr '-' '_')"
+      ports="$LIVE_DB_PORT${LIVE_REDIS_PORT:+${LIVE_DB_PORT:+, }$LIVE_REDIS_PORT}"
+      printf '\t# %s\n\tchain %s {\n\t\tct state established,related accept\n' "$d" "$c"
+      [ -z "$ports" ] || printf '\t\tmeta l4proto tcp ct original ip daddr 127.0.0.1 ct original proto-dst { %s } accept\n' "$ports"
+      # Devices at home have public IPv6 addresses, which no list of private
+      # ranges covers, so a site gets IPv4 only
+      printf '\t\tmeta nfproto ipv6 reject with icmpx admin-prohibited\n\t\tgoto to_internet\n\t}\n'
+    done
+    cat <<EOF
+	# Anywhere but this machine and private networks
+	chain to_internet {
+		fib daddr type != unicast reject with icmpx admin-prohibited
+		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } reject with icmpx admin-prohibited
+		ip6 daddr { ::1, ::ffff:0:0/96, 64:ff9b:1::/48, fc00::/7, fe80::/10, ff00::/8 } reject with icmpx admin-prohibited
+		accept
+	}
+}
+EOF
+  } >"$1"
+}
+
+# --- Cloudflare: zones, the tunnel, DNS --------------------------------------
+# cf_zone_of HOST: the zone it's in. Sets CFZ_ID, CFZ_NAME, CFZ_ACCOUNT
+cf_zone_of() {
+  local candidate="$1" r
+  load_token
+  [ -n "$CF_API_TOKEN" ] || die "No Cloudflare token. Run: vhosty setup"
+  while [ "$(printf '%s' "$candidate" | awk -F. '{print NF}')" -ge 2 ]; do
+    r="$(cf GET "zones?name=$candidate")" || die "Couldn't reach Cloudflare's API"
+    CFZ_ID="$(printf '%s' "$r" | json_get result.0.id)"
+    if [ -n "$CFZ_ID" ]; then
+      CFZ_NAME="$candidate"
+      CFZ_ACCOUNT="$(printf '%s' "$r" | json_get result.0.account.id)"
+      return 0
+    fi
+    candidate="${candidate#*.}"
+  done
+  die "No Cloudflare zone for $1 that vhosty's token can see. In Cloudflare, give the token Zone → DNS → Edit for that domain (My Profile → API Tokens)."
+}
+
+tunnel_conf() { echo "$LIVE_CONF_DIR/tunnel.conf"; }
+
+# This machine's tunnel, created once and reused: sets TUNNEL_ID, TUNNEL_ACCOUNT.
+# Its token goes in ~/.vhosty/tunnel.env, read by cloudflared and nothing else.
+cf_tunnel_ensure() { # cf_tunnel_ensure ACCOUNT
+  local account="$1" name r token
+  TUNNEL_ID=""; TUNNEL_ACCOUNT=""
+  # shellcheck disable=SC1090
+  if [ -f "$(tunnel_conf)" ]; then . "$(tunnel_conf)"; fi
+  if [ -n "$TUNNEL_ID" ] && [ "$TUNNEL_ACCOUNT" != "$account" ]; then
+    die "This domain is in another Cloudflare account than this machine's tunnel. A tunnel only serves domains in its own account."
+  fi
+  name="vhosty-$(lower "$(hostname -s 2>/dev/null || hostname)")"
+  if [ -z "$TUNNEL_ID" ]; then
+    r="$(cf GET "accounts/$account/cfd_tunnel?name=$name&is_deleted=false")"
+    cf_ok "$r" || die "Cloudflare refused to list tunnels: $(cf_error "$r"). The token needs Account → Cloudflare Tunnel → Edit."
+    TUNNEL_ID="$(printf '%s' "$r" | json_get result.0.id)"
+    if [ -n "$TUNNEL_ID" ]; then
+      warn "using the tunnel $name that's already in your Cloudflare account. If another machine with this hostname uses it, Cloudflare splits visitors between the two."
+    else
+      r="$(cf POST "accounts/$account/cfd_tunnel" "{\"name\":\"$name\",\"config_src\":\"cloudflare\"}")"
+      cf_ok "$r" || die "Couldn't create a Cloudflare tunnel: $(cf_error "$r")"
+      TUNNEL_ID="$(printf '%s' "$r" | json_get result.id)"
+      ok "created the Cloudflare tunnel $name"
+    fi
+    TUNNEL_ACCOUNT="$account"
+    mkdir -p "$LIVE_CONF_DIR"
+    printf 'TUNNEL_ID=%q\nTUNNEL_ACCOUNT=%q\nTUNNEL_NAME=%q\n' "$TUNNEL_ID" "$TUNNEL_ACCOUNT" "$name" >"$(tunnel_conf)"
+  fi
+  # The token is fetched again if it's for another tunnel than this one
+  if ! grep -qx "VHOSTY_TUNNEL_ID=$TUNNEL_ID" "$TUNNEL_ENV" 2>/dev/null || ! grep -q '^TUNNEL_TOKEN=.' "$TUNNEL_ENV"; then
+    r="$(cf GET "accounts/$account/cfd_tunnel/$TUNNEL_ID/token")"
+    cf_ok "$r" || die "Couldn't get the tunnel's token: $(cf_error "$r")"
+    token="$(printf '%s' "$r" | json_get result)"
+    ( umask 077; printf 'VHOSTY_TUNNEL_ID=%s\nTUNNEL_TOKEN=%s\n' "$TUNNEL_ID" "$token" >"$TUNNEL_ENV" )
+  fi
+  # One rule: everything to the public listener. Which names exist is up to
+  # DNS and Caddy, so publishing a domain never changes the tunnel.
+  r="$(cf PUT "accounts/$account/cfd_tunnel/$TUNNEL_ID/configurations" \
+    "{\"config\":{\"ingress\":[{\"service\":\"http://127.0.0.1:$PUBLIC_PORT\"}]}}")"
+  cf_ok "$r" || die "Couldn't set the tunnel's route: $(cf_error "$r")"
+}
+
+live_hosts() { # live_hosts DOMAIN, after live_load: the names it publishes
+  echo "$1"
+  if [ "$LIVE_WWW" = "yes" ]; then echo "www.$1"; fi
+}
+
+# A host's A, AAAA and CNAME records, one JSON object per line
+cf_web_records() { # cf_web_records ZONE HOST
+  local r
+  r="$(cf GET "zones/$1/dns_records?name=$2&per_page=100")"
+  cf_ok "$r" || die "Couldn't read $2's DNS records: $(cf_error "$r")"
+  printf '%s' "$r" | jq -c '.result[] | select(.type == "A" or .type == "AAAA" or .type == "CNAME")
+    | {id, type, name, content, proxied, ttl, comment}'
+}
+
+cf_has_ours() { # cf_has_ours RECORDS: is one of them vhosty's, to this machine's tunnel?
+  printf '%s\n' "$1" | jq -e -s --arg c "$LIVE_COMMENT" --arg t "$TUNNEL_ID.cfargotunnel.com" \
+    'map(select(.comment == $c and .content == $t)) | length > 0' >/dev/null
+}
+
+cf_is_ours() { # a record's JSON on stdin: vhosty's, to this machine's tunnel?
+  jq -e --arg c "$LIVE_COMMENT" --arg t "$TUNNEL_ID.cfargotunnel.com" '.comment == $c and .content == $t' >/dev/null
+}
+
+# Points the domain (and www) at the tunnel. Records that are there already stop
+# it, unless OVERWRITE=1: then they're saved to dns-old first, for unpublish to
+# put back. Mail, TXT and other names are never touched.
+live_dns_check() { # live_dns_check DOMAIN OVERWRITE
+  local d="$1" overwrite="$2" host rec recs others=""
+  # Every host's records are read before anything changes. A read that fails
+  # stops here: an empty answer would look like nothing there to protect.
+  for host in $(live_hosts "$d"); do
+    recs="$(cf_web_records "$LIVE_ZONE" "$host")" || die "Nothing in DNS was changed."
+    while IFS= read -r rec; do
+      [ -n "$rec" ] || continue
+      printf '%s' "$rec" | cf_is_ours && continue
+      others="$others
+$host  $(printf '%s' "$rec" | jq -r '"\(.type) \(.content)\(if .proxied then " (proxied)" else "" end)"')"
+    done <<EOF
+$recs
+EOF
+  done
+  if [ -n "$others" ] && [ "$overwrite" != "1" ]; then
+    warn "These records answer for $d now:"
+    printf '%s\n' "$others" | while IFS= read -r rec; do [ -z "$rec" ] || printf '      %s\n' "$rec"; done
+    die "Left them as they are. To replace them: vhosty publish $d --overwrite-dns. vhosty saves them first, and vhosty unpublish $d puts them back."
+  fi
+}
+
+# After live_dns_check
+live_dns_publish() { # live_dns_publish DOMAIN OVERWRITE
+  local d="$1" overwrite="$2" host rec recs body r id old
+  old="$(live_dns_old "$d")"
+  for host in $(live_hosts "$d"); do
+    recs="$(cf_web_records "$LIVE_ZONE" "$host")" || die "Stopped partway: what's been replaced so far is saved, and vhosty unpublish $d puts it back."
+    while IFS= read -r rec; do
+      [ -n "$rec" ] || continue
+      if printf '%s' "$rec" | cf_is_ours; then continue; fi
+      # Something appeared since the check: only --overwrite-dns replaces anything
+      [ "$overwrite" = "1" ] || die "$host has a record that wasn't there a moment ago. Nothing of it was changed; run this again to see it."
+      id="$(printf '%s' "$rec" | json_get id)"
+      rec="$(printf '%s' "$rec" | jq -c 'del(.id)')"
+      # Saved first, once: a retry after a failed delete doesn't save it twice
+      grep -qxF -- "$rec" "$old" 2>/dev/null || { ( umask 077; printf '%s\n' "$rec" >>"$old" ); }
+      r="$(cf DELETE "zones/$LIVE_ZONE/dns_records/$id")"
+      cf_ok "$r" || die "Couldn't remove $host's old record: $(cf_error "$r"). What's been replaced so far is saved, and vhosty unpublish $d puts it back."
+      info "replaced $host $(printf '%s' "$rec" | jq -r '"\(.type) \(.content)"') (saved, for unpublish)"
+    done <<EOF
+$recs
+EOF
+    if ! cf_has_ours "$recs"; then
+      body="{\"type\":\"CNAME\",\"name\":\"$host\",\"content\":\"$TUNNEL_ID.cfargotunnel.com\",\"proxied\":true,\"ttl\":1,\"comment\":\"$LIVE_COMMENT\"}"
+      r="$(cf POST "zones/$LIVE_ZONE/dns_records" "$body")"
+      cf_ok "$r" || die "Couldn't point $host at the tunnel: $(cf_error "$r"). What's been replaced so far is saved, and vhosty unpublish $d puts it back."
+    fi
+    ok "$host → this machine's tunnel"
+  done
+}
+
+# Removes vhosty's records for the domain and puts back what publishing replaced
+live_dns_unpublish() { # live_dns_unpublish DOMAIN
+  local d="$1" host rec recs id r old line kept
+  TUNNEL_ID=""
+  # shellcheck disable=SC1090
+  if [ -f "$(tunnel_conf)" ]; then . "$(tunnel_conf)"; fi
+  [ -n "$LIVE_ZONE" ] || return 0
+  # www too, whatever LIVE_WWW says now: a record of ours there is removed,
+  # unless www.<domain> is a live copy of its own
+  for host in "$d" "www.$d"; do
+    [ "$host" = "$d" ] || [ ! -f "$(live_file "$host")" ] || continue
+    recs="$(cf_web_records "$LIVE_ZONE" "$host")" || return 1
+    while IFS= read -r rec; do
+      [ -n "$rec" ] || continue
+      printf '%s' "$rec" | cf_is_ours || continue
+      id="$(printf '%s' "$rec" | json_get id)"
+      r="$(cf DELETE "zones/$LIVE_ZONE/dns_records/$id")"
+      cf_ok "$r" || { bad "couldn't remove $host's record: $(cf_error "$r")"; return 1; }
+      ok "removed $host → tunnel"
+    done <<EOF
+$recs
+EOF
+  done
+  old="$(live_dns_old "$d")"
+  [ -f "$old" ] || return 0
+  # One record at a time, each taken off the list once it's back (or found
+  # there already), so a retry after a failure picks up where this stopped
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    host="$(printf '%s' "$line" | json_get name)"
+    recs="$(cf_web_records "$LIVE_ZONE" "$host")" || return 1
+    if ! printf '%s\n' "$recs" | jq -e -s --argjson r "$line" 'map(select(.type == $r.type and .content == $r.content)) | length > 0' >/dev/null; then
+      r="$(cf POST "zones/$LIVE_ZONE/dns_records" "$line")"
+      cf_ok "$r" || { bad "couldn't put back $(printf '%s' "$line" | jq -r '"\(.name) \(.type) \(.content)"'): $(cf_error "$r"). It's still saved in $old"; return 1; }
+    fi
+    ok "put back $(printf '%s' "$line" | jq -r '"\(.name) \(.type) \(.content)"')"
+    kept="$(grep -vxF -- "$line" "$old" || true)"
+    if [ -n "$kept" ]; then ( umask 077; printf '%s\n' "$kept" >"$old.tmp" ); mv "$old.tmp" "$old"; else rm -f "$old"; fi
+  done <"$old"
+}
+
+# --- Services the public can reach: systemd system units ------------------------
+install_cloudflared() { # install_cloudflared [new: even if it's there]
+  local tmp
+  [ ! -x "$CLOUDFLARED_BIN" ] || [ "${1:-}" = "new" ] || return 0
+  mkdir -p "$BIN_DIR"
+  make_tmp tmp
+  info "downloading cloudflared ($(arch_name))"
+  download "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$(arch_name)" "$tmp" \
+    || die "cloudflared download failed"
+  chmod 700 "$tmp"
+  "$tmp" --version >/dev/null 2>&1 || die "The downloaded cloudflared doesn't run here"
+  mv "$tmp" "$CLOUDFLARED_BIN"
+  ok "$("$CLOUDFLARED_BIN" --version 2>/dev/null | head -1)"
+}
+
+# The start of a unit that needs the firewall: without its rules, it doesn't run
+public_unit_head() { # public_unit_head DESCRIPTION [AFTER]
+  cat <<EOF
+$PUBLIC_MARK
+[Unit]
+Description=vhosty: $1
+Requires=vhosty-firewall.service
+After=vhosty-firewall.service network-online.target${2:+ $2}
+Wants=network-online.target
+
+[Service]
+EOF
+}
+
+public_unit_log() { # public_unit_log NAME
+  local f="${LOG_DIR//\%/%%}/$1.log"
+  printf 'StandardOutput=append:%s\nStandardError=append:%s\n' "$f" "$f"
+}
+
+write_public_units() { # write_public_units DIR
+  local out="$1" d name
+  cat >"$out/vhosty-firewall.service" <<EOF
+$PUBLIC_MARK
+[Unit]
+Description=vhosty: what published sites may connect to
+After=local-fs.target nftables.service ufw.service
+# Either of these flushes every table, this one too, so it's loaded again
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f $ETC_DIR/firewall.nft
+ExecReload=/usr/sbin/nft -f $ETC_DIR/firewall.nft
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  {
+    public_unit_head "Caddy for published sites"
+    cat <<EOF
+Type=notify
+ExecStart=$LIB_DIR/caddy run --config $ETC_DIR/Caddyfile --adapter caddyfile
+ExecReload=$LIB_DIR/caddy reload --config $ETC_DIR/Caddyfile --adapter caddyfile --force --address unix//run/vhosty/web/admin.sock
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=vhosty/web
+RuntimeDirectoryMode=0700
+Environment=HOME=/tmp XDG_DATA_HOME=/tmp XDG_CONFIG_HOME=/tmp
+EOF
+    sandbox_base vhosty-web
+    echo "RestrictSUIDSGID=yes"
+    # /run/vhosty: each live copy's PHP socket comes and goes there
+    cat <<EOF
+BindReadOnlyPaths=$ETC_DIR/Caddyfile $SRV_DIR
+BindPaths=/run/vhosty
+IPAddressAllow=127.0.0.1/32
+IPAddressDeny=any
+MemoryMax=25%
+TasksMax=1000
+EOF
+    public_unit_log web
+    printf '\n[Install]\nWantedBy=multi-user.target\n'
+  } >"$out/vhosty-web.service"
+
+  if [ -n "$(live_public)" ]; then
+    {
+      public_unit_head "Cloudflare Tunnel for published sites" vhosty-web.service
+      cat <<EOF
+EnvironmentFile=$ETC_DIR/tunnel.env
+ExecStart=$LIB_DIR/cloudflared tunnel --no-autoupdate run
+Restart=always
+RestartSec=5
+Environment=HOME=/tmp
+EOF
+      sandbox_base vhosty-tunnel
+      printf 'RestrictSUIDSGID=yes\nIPAddressDeny=%s\nMemoryMax=25%%\nTasksMax=1000\n' "$SANDBOX_PRIVATE"
+      public_unit_log cloudflared
+      printf '\n[Install]\nWantedBy=multi-user.target\n'
+    } >"$out/vhosty-cloudflared.service"
+  fi
+
+  for name in $(live_php_names); do
+    site_load "$name"; d="$SITE_LIVE"; live_load "$d"
+    {
+      public_unit_head "PHP $(site_php) for https://$d"
+      cat <<EOF
+Type=notify
+ExecStart=$(fpm_bin "$(site_php)") --nodaemonize --fpm-config /opt/vhosty/php/php-fpm.conf
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=vhosty/$name
+RuntimeDirectoryMode=0711
+EOF
+      live_sandbox run
+      public_unit_log "live-$name"
+      printf '\n[Install]\nWantedBy=multi-user.target\n'
+    } >"$out/vhosty-live-$name.service"
+  done
+
+  for name in $(live_queue_names); do
+    site_load "$name"; d="$SITE_LIVE"; live_load "$d"
+    {
+      public_unit_head "queue worker for https://$d"
+      cat <<EOF
+ExecStart=/opt/vhosty/php/php artisan queue:work --sleep=3 --tries=3 --max-time=3600
+Restart=always
+RestartSec=2
+TimeoutStopSec=60
+EOF
+      live_sandbox run
+      public_unit_log "queue-$name"
+      printf '\n[Install]\nWantedBy=multi-user.target\n'
+    } >"$out/vhosty-queue-$name.service"
+  done
+
+  for name in $(live_schedule_names); do
+    site_load "$name"; d="$SITE_LIVE"; live_load "$d"
+    {
+      public_unit_head "Laravel's scheduler for https://$d"
+      printf 'Type=oneshot\nExecStart=/opt/vhosty/php/php artisan schedule:run --no-interaction\n'
+      live_sandbox run
+      public_unit_log "schedule-$name"
+    } >"$out/vhosty-schedule-$name.service"
+    cat >"$out/vhosty-schedule-$name.timer" <<EOF
+$PUBLIC_MARK
+[Unit]
+Description=vhosty: Laravel's scheduler for https://$d, every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+EOF
+  done
+}
+
+# ~/.vhosty/public: what /etc/vhosty and /etc/systemd/system should hold
+write_public_configs() {
+  local d dir
+  rm -rf -- "$PUBLIC_DIR"
+  is_linux && [ -n "$(live_ready)" ] || return 0
+  ( umask 022
+    mkdir -p "$PUBLIC_DIR/etc/sites" "$PUBLIC_DIR/units"
+    # Public resolvers: the machine's own may be on the LAN or the tailnet, and
+    # would answer with the names there
+    printf '%s\nnameserver 1.1.1.1\nnameserver 1.0.0.1\n' "$PUBLIC_MARK" >"$PUBLIC_DIR/etc/resolv.conf"
+    write_public_caddyfile "$PUBLIC_DIR/etc/Caddyfile"
+    write_public_firewall "$PUBLIC_DIR/etc/firewall.nft"
+    for d in $(live_ready); do
+      live_load "$d"; site_load "$LIVE_NAME"
+      dir="$PUBLIC_DIR/etc/sites/$LIVE_NAME/bin"
+      mkdir -p "$dir"
+      printf '# vhosty publish\n[safe]\n\tdirectory = %s/repo.git\n\tdirectory = %s\n' "$(live_root "$d")" "$LIVE_DIR" >"$dir/gitconfig"
+      ! php_enabled || { write_live_fpm "$dir/php-fpm.conf"; write_live_php "$dir/php"; }
+    done
+    write_public_units "$PUBLIC_DIR/units" )
+}
+
+# A fingerprint of all that public_sync installs, the tunnel's token and the
+# binaries' dates included
+public_hash() {
+  local f
+  { [ ! -d "$PUBLIC_DIR" ] || ( cd "$PUBLIC_DIR" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do echo "$f"; cat "$f"; done )
+    cat "$TUNNEL_ENV" 2>/dev/null || true
+    for f in "$CADDY_BIN" "$CLOUDFLARED_BIN"; do stat -c '%s %Y' "$f" 2>/dev/null || true; done
+  } | hash_stdin
+}
+
+# Is what's installed current, and running? Asked on every rebuild, without root,
+# so one that has nothing to do with published sites needs no password
+public_current() {
+  local f u
+  [ "$(cat "$ETC_DIR/stamp" 2>/dev/null || true)" = "$(public_hash)" ] || return 1
+  for f in "$PUBLIC_DIR"/units/*; do
+    [ -f "$f" ] || continue
+    u="${f##*/}"
+    case "$u" in vhosty-schedule-*.service) continue ;; esac
+    case "$(systemctl show -p ActiveState --value "$u" 2>/dev/null || true)" in active|reloading|activating) ;; *) return 1 ;; esac
+  done
+  return 0
+}
+
+# Run by root, with everything it needs as arguments. Copies what changed, and
+# restarts only what that touches.
+PUBLIC_INSTALL='
+set -eu
+PATH="$PATH:/usr/sbin:/sbin"; umask 022
+stage="$1" etc="$2" units="$3" lib="$4" srv="$5" logs="$6" owner="$7" token="$8" caddy="$9"; shift 9
+cloudflared="$1" stamp="$2" mark="$3"; shift 3   # the rest: each log, and the user that writes to it
+restart=" " web="" fw=""
+user() { id -u "$1" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$1"; }
+put() { # put MODE FROM TO: 0 if it changed
+  if cmp -s "$2" "$3"; then return 1; fi
+  install -m "$1" "$2" "$3.new" && mv -f "$3.new" "$3"
+}
+user vhosty-web; user vhosty-tunnel
+nft -c -f "$stage/etc/firewall.nft"   # before anything changes
+install -d -m 0755 "$etc" "$etc/sites" "$lib"
+install -d -m 0711 "$srv"
+while [ $# -ge 2 ]; do
+  [ -e "$logs/$1.log" ] || install -m 0660 /dev/null "$logs/$1.log"
+  chown "$owner:$2" "$logs/$1.log"; chmod 0660 "$logs/$1.log"
+  shift 2
+done
+for f in "$units"/vhosty-*; do
+  [ -f "$f" ] && [ ! -f "$stage/units/${f##*/}" ] && [ "$(head -1 "$f")" = "$mark" ] || continue
+  systemctl disable --now --quiet "${f##*/}" 2>/dev/null || true
+  rm -f "$f"; echo "stopped ${f##*/} (no longer used)"
+done
+for d in "$etc"/sites/*/; do
+  d="${d%/}"; [ -d "$d" ] && [ ! -d "$stage/etc/sites/${d##*/}" ] || continue
+  rm -rf "$d"
+done
+! put 0644 "$stage/etc/resolv.conf" "$etc/resolv.conf" || restart="$restart all "
+! put 0644 "$stage/etc/firewall.nft" "$etc/firewall.nft" || fw=1
+! put 0644 "$stage/etc/Caddyfile" "$etc/Caddyfile" || web=1
+for d in "$stage"/etc/sites/*/; do
+  d="${d%/}"; n="${d##*/}"; install -d -m 0755 "$etc/sites/$n" "$etc/sites/$n/bin"
+  for f in "$d"/bin/*; do
+    m=0644; [ ! -x "$f" ] || m=0755
+    ! put "$m" "$f" "$etc/sites/$n/bin/${f##*/}" || restart="$restart vhosty-live-$n.service vhosty-queue-$n.service "
+  done
+done
+! put 0755 "$caddy" "$lib/caddy" || restart="$restart vhosty-web.service "
+[ ! -f "$stage/units/vhosty-cloudflared.service" ] || {
+  ! put 0755 "$cloudflared" "$lib/cloudflared" || restart="$restart vhosty-cloudflared.service "
+  ! put 0600 "$token" "$etc/tunnel.env" || restart="$restart vhosty-cloudflared.service "
+}
+for f in "$stage"/units/*; do
+  ! put 0644 "$f" "$units/${f##*/}" || restart="$restart ${f##*/} "
+done
+systemctl daemon-reload
+# The rules first: everything else requires them
+systemctl enable --quiet vhosty-firewall.service
+if [ -n "$fw" ] && systemctl is-active --quiet vhosty-firewall.service; then systemctl reload vhosty-firewall.service
+else systemctl start vhosty-firewall.service; fi
+for f in "$stage"/units/vhosty-live-*.service "$stage"/units/vhosty-web.service "$stage"/units/vhosty-queue-*.service "$stage"/units/vhosty-cloudflared.service "$stage"/units/*.timer; do
+  [ -f "$f" ] || continue
+  u="${f##*/}"
+  systemctl enable --quiet "$u"
+  case "$restart" in
+    *" $u "*|*" all "*) systemctl restart "$u"; echo "started $u" ;;
+    *) if [ "$u" = vhosty-web.service ] && [ -n "$web" ] && systemctl is-active --quiet "$u"; then systemctl reload "$u"; echo "reloaded $u"
+       else systemctl start "$u"; fi ;;
+  esac
+done
+printf "%s\n" "$stamp" >"$etc/stamp"
+'
+
+# And when the last live copy is gone, all of it goes
+PUBLIC_REMOVE='
+set -eu
+PATH="$PATH:/usr/sbin:/sbin"
+etc="$1" units="$2" lib="$3" srv="$4" mark="$5"
+for f in "$units"/vhosty-*; do
+  [ -f "$f" ] && [ "$(head -1 "$f")" = "$mark" ] || continue
+  systemctl disable --now --quiet "${f##*/}" 2>/dev/null || true
+  rm -f "$f"
+done
+systemctl daemon-reload
+nft delete table inet vhosty 2>/dev/null || true
+rm -rf "$etc" "$lib"
+for u in vhosty-web vhosty-tunnel; do ! id -u "$u" >/dev/null 2>&1 || userdel "$u"; done
+rmdir "$srv" 2>/dev/null || true
+'
+
+root_notice() { # root_notice "why": said once, when sudo is about to ask
+  [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null || info "$1 (asks for your password)" >&2
+}
+
+public_remove() {
+  [ -d "$ETC_DIR" ] || return 0
+  root_notice "removing the services for published sites"
+  as_root sh -c "$PUBLIC_REMOVE" remove "$ETC_DIR" "$SYS_UNIT_DIR" "$LIB_DIR" "$SRV_DIR" "$PUBLIC_MARK" || die "Couldn't remove the services for published sites"
+  ok "removed the services for published sites"
+}
+
+# Installs ~/.vhosty/public if it differs from what's there. After your own
+# services, as an older vhosty's Caddy may still hold PUBLIC_PORT.
+public_sync() {
+  local logs d out name
+  is_linux || return 0
+  [ -d "$PUBLIC_DIR" ] || { public_remove; return 0; }
+  ! public_current || return 0
+  out="$("$CADDY_BIN" validate --config "$PUBLIC_DIR/etc/Caddyfile" --adapter caddyfile 2>&1)" \
+    || { printf '%s\n' "$out" | grep -i error | tail -5 >&2; die "The config for published sites has errors (above), so what runs now was left as it is."; }
+  logs="web vhosty-web cloudflared vhosty-tunnel"
+  for d in $(live_ready); do
+    live_load "$d"; name="$LIVE_NAME"
+    logs="$logs live-$name $LIVE_USER queue-$name $LIVE_USER schedule-$name $LIVE_USER"
+  done
+  root_notice "updating the services for published sites"
+  mkdir -p "$LOG_DIR"
+  # shellcheck disable=SC2086
+  out="$(as_root sh -c "$PUBLIC_INSTALL" install "$PUBLIC_DIR" "$ETC_DIR" "$SYS_UNIT_DIR" "$LIB_DIR" "$SRV_DIR" "$LOG_DIR" "$VHOSTY_USER" \
+    "$TUNNEL_ENV" "$CADDY_BIN" "$CLOUDFLARED_BIN" "$(public_hash)" "$PUBLIC_MARK" $logs)" \
+    || die "Couldn't update the services for published sites (above). See: systemctl --failed 'vhosty-*'"
+  printf '%s\n' "$out" | while IFS= read -r d; do [ -z "$d" ] || ok "$d"; done
+}
+
+# --- The live copy -------------------------------------------------------------
+# Where the dev site's code comes from: sets SRC_KIND (remote | local | copy),
+# SRC_URL, SRC_BRANCH
+live_source() { # live_source DEV_DIR BRANCH
+  local dir="$1" top
+  SRC_KIND="copy"; SRC_URL=""; SRC_BRANCH="${2:-}"
+  top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -z "$top" ] || [ "$(cd "$top" && pwd -P)" != "$(cd "$dir" && pwd -P)" ]; then
+    [ -z "$SRC_BRANCH" ] || die "--branch: $dir isn't a git checkout"
+    return 0
+  fi
+  SRC_URL="$(git -C "$dir" remote get-url origin 2>/dev/null || true)"
+  if [ -n "$SRC_URL" ]; then
+    SRC_KIND="remote"
+    if [ -z "$SRC_BRANCH" ]; then
+      SRC_BRANCH="$(git -C "$dir" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+      SRC_BRANCH="${SRC_BRANCH#origin/}"
+    fi
+    if [ -z "$SRC_BRANCH" ]; then
+      SRC_BRANCH="$(git ls-remote --symref "$SRC_URL" HEAD </dev/null 2>/dev/null | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p' | head -1 || true)"
+    fi
+  else
+    # No remote: the dev checkout's committed work, never what's uncommitted
+    SRC_KIND="local"; SRC_URL="$dir"
+    [ -n "$SRC_BRANCH" ] || SRC_BRANCH="$(git -C "$dir" symbolic-ref --short HEAD 2>/dev/null || true)"
+  fi
+  [ -n "$SRC_BRANCH" ] || die "Couldn't tell which branch to publish. Name one: --branch main"
+}
+
+# The code, from where your keys can get it, into repo.git, which the live copy
+# clones and pulls from: it never has those keys. The URL stays out of it, as
+# one with a token in it would be there for the site to read.
+live_fetch() { # after live_load
+  local repo b="$LIVE_BRANCH"
+  [ -n "$LIVE_REPO" ] || return 0
+  repo="$(live_repo "$LIVE_DOMAIN")"
+  ( umask 022
+    [ -d "$repo" ] || git init --quiet --bare "$repo" || exit 1
+    git -C "$repo" symbolic-ref HEAD "refs/heads/$b" && chmod 755 "$repo" \
+      && git -C "$repo" fetch --quiet --no-write-fetch-head --no-tags -- "$LIVE_REPO" "+refs/heads/$b:refs/heads/$b" </dev/null )
+}
+
+live_url_plain() { printf '%s' "$1" | sed 's|//[^/@]*@|//|'; }   # without a password or token
+
+# What the dev site's .env says about its database: sets LP_* (the plan). Dies
+# before anything is made, for a database vhosty can't give a copy of its own.
+live_db_plan() { # live_db_plan DOMAIN DEV_DIR COPY IMPORT
+  local d="$1" dev="$2" copy="$3" import="$4" env conn url host port st=0
+  LP_KIND="none"; LP_ENGINE=""; LP_SERVICE=""; LP_IMAGE=""; LP_NAME=""; LP_SRC=""; LP_DEV_DB=""
+  env="$dev/.env"
+  [ -f "$env" ] || env="$dev/.env.example"
+  [ -f "$env" ] || { [ "$copy$import" = "00" ] || die "$dev has no .env, so there's no database to copy or load into"; return 0; }
+  conn="$(worktree_env_get "$env" DB_CONNECTION)"
+  url="$(worktree_env_get "$env" DB_URL)"; [ -n "$url" ] || url="$(worktree_env_get "$env" DATABASE_URL)"
+  [ -z "$url" ] || die "$env connects with a database URL, which vhosty doesn't rewrite. Use DB_HOST, DB_DATABASE and the rest instead, so the live copy can have a database of its own."
+  case "$conn" in
+    "")
+      [ "$copy$import" = "00" ] || die "$env names no DB_CONNECTION, so there's no database to copy or load into"
+      return 0 ;;
+    sqlite)
+      LP_KIND="sqlite"; LP_NAME="$(live_root "$d")/data/database.sqlite"
+      if [ "$copy" = "1" ]; then
+        LP_SRC="$(worktree_sqlite_path "$dev/.env" "$dev")"
+        [ -f "$LP_SRC" ] || die "--copy-db: $LP_SRC isn't there"
+      fi
+      [ "$copy$import" = "00" ] || command -v sqlite3 >/dev/null 2>&1 || die "Copying or loading a sqlite database needs sqlite3 (sudo apt install sqlite3)"
+      return 0 ;;
+    mysql|mariadb) LP_ENGINE="mysql"; port=3306 ;;
+    pgsql) LP_ENGINE="postgres"; port=5432 ;;
+    *) die "vhosty doesn't make $conn databases, so the live copy can't have one of its own. Use MySQL, Postgres or sqlite on vhosty's docker services." ;;
+  esac
+  host="$(worktree_env_get "$env" DB_HOST)"
+  case "$host" in
+    ""|127.0.0.1) ;;
+    *) die "$env's DB_HOST is $host. A live database is made like dev's, so dev has to use one of vhosty's docker services (127.0.0.1)." ;;
+  esac
+  [ -z "$(worktree_env_get "$env" DB_PORT)" ] || port="$(worktree_env_get "$env" DB_PORT)"
+  [ -n "$VHOSTY_SERVICES_DIR" ] || die "The live database is made like dev's, and this machine has no vhosty docker services. Run: vhosty services init"
+  need_services
+  LP_SERVICE="$(worktree_db_service "$LP_ENGINE" "$port")" || st=$?
+  case "$st" in
+    0) ;;
+    3) die "compose.yaml says $LP_SERVICE publishes port $port, but no running container does. Start it: vhosty services up $LP_SERVICE" ;;
+    *) die "No running vhosty docker service publishes $LP_ENGINE on port $port, where $env's database is." ;;
+  esac
+  LP_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$(service_container "$LP_SERVICE")" 2>/dev/null || true)"
+  [ -n "$LP_IMAGE" ] || die "Couldn't tell which image $LP_SERVICE runs"
+  LP_KIND="server"
+  # Sites share a MySQL server, so a name is one domain's alone: a-b.com and
+  # a.b.com would both be live_a_b_com
+  LP_NAME="live_$(printf '%s' "$d" | LC_ALL=C tr -c 'a-z0-9\n' '_' | cut -c1-48)"
+  case "$d" in *-*|?????????????????????????????????????????????????*) LP_NAME="${LP_NAME}_$(worktree_hash "$d")" ;; esac
+  LP_DEV_DB="$(worktree_env_resolved "$env" DB_DATABASE || true)"
+  worktree_ident_ok "$LP_DEV_DB" || LP_DEV_DB=""
+  if [ "$copy" = "1" ]; then
+    [ -n "$LP_DEV_DB" ] || die "--copy-db: $env has no DB_DATABASE vhosty can read, or it isn't a plain name"
+    LP_SRC="$LP_DEV_DB"
+  fi
+}
+
+# A dump made with --databases would load into the database it names, not the new one
+live_check_dump() { # live_check_dump FILE
+  [ -f "$1" ] && [ -r "$1" ] || die "--import-db: can't read $1"
+  if live_cat_dump "$1" | grep -qiE '^(USE[[:space:]]|CREATE DATABASE|\\connect)'; then
+    die "--import-db: $1 names a database (USE or CREATE DATABASE), so it would load into that one, not the live copy's. Dump just the one database's tables: mysqldump <db> (no --databases), or pg_dump --no-owner --no-privileges <db>."
+  fi
+}
+
+live_cat_dump() { case "$1" in *.gz) gzip -dc "$1" ;; *) cat "$1" ;; esac; }
+
+# --- Its database and Redis -----------------------------------------------------
+# Postgres and Redis: containers of its own, a compose project per live copy.
+# MySQL: one server for all live copies (per image), as each takes some 450 MB,
+# where a site has a login that sees its own database and nothing else.
+# Never the docker services: they're for dev, and MySQL's root and Postgres's
+# superuser need no password there, so a site let near one would have it all.
+live_svc() { # live_svc COMMAND [ARGS...], after live_load: with this copy's services as vhosty's
+  VHOSTY_SERVICES_DIR="$(live_services_dir "$LIVE_DOMAIN")" "$@"
+}
+
+live_mysql_dir() { echo "$LIVE_MYSQL_DIR/$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C tr -c 'a-z0-9' '-')"; } # live_mysql_dir IMAGE
+
+live_mysql() { # live_mysql COMMAND [ARGS...], after live_load: with its MySQL server's as vhosty's
+  VHOSTY_SERVICES_DIR="$(live_mysql_dir "$LIVE_DB_IMAGE")" "$@"
+}
+
+# The server for LIVE_DB_IMAGE: made if it isn't there, started, and ready
+live_mysql_up() {
+  local dir env out mem port
+  dir="$(live_mysql_dir "$LIVE_DB_IMAGE")"; env="$dir/.env"
+  if [ ! -f "$dir/compose.yaml" ]; then
+    port="$(worktree_env_get "$env" DB_PORT 2>/dev/null || true)"
+    [ -n "$port" ] || port="$(live_free_port)" || exit 1
+    mem="$(services_mem_mb)"; mem=$((mem / 4)); [ "$mem" -ge 1024 ] || mem=1024
+    ( umask 077; mkdir -p "$dir"; [ -f "$env" ] || printf '# The passwords of the MySQL server in compose.yaml: its root, and each live copy\n' >"$env" )
+    [ -n "$(worktree_env_get "$env" DB_ROOT_PASSWORD)" ] || worktree_env_set "$env" DB_ROOT_PASSWORD "$(live_secret)"
+    worktree_env_set "$env" DB_PORT "$port"
+    # Root signs in from inside the container only. The host cache is off, as with
+    # it one site's broken connections would shut out the others: they all come
+    # from the same address. The binary log is for replicas, and with it on a
+    # login that isn't an admin can't make triggers.
+    cat >"$dir/compose.yaml.new" <<EOF
+# Written by vhosty publish: the MySQL server of the live copies that use it, each
+# with a database and a login of its own. vhosty unpublish --delete of the last one
+# removes it.
+name: vhosty-shared-${dir##*/}
+
+services:
+  mysql:
+    image: "$LIVE_DB_IMAGE" # as dev's
+    restart: unless-stopped
+    command: ["--skip-log-bin", "--skip-name-resolve", "--host-cache-size=0"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: ${mem}m
+    pids_limit: 1000
+    environment:
+      MYSQL_ROOT_PASSWORD: \${DB_ROOT_PASSWORD}
+      MYSQL_ROOT_HOST: "127.0.0.1"
+    ports: ["127.0.0.1:\${DB_PORT}:3306"]
+    volumes: ["mysql:/var/lib/mysql"]
+
+volumes:
+  mysql:
+EOF
+    mv -f "$dir/compose.yaml.new" "$dir/compose.yaml"
+    info "starting a MySQL server for live copies ($LIVE_DB_IMAGE)"
+  fi
+  out="$(live_mysql dc up -d --quiet-pull 2>&1)" || { printf '%s\n' "$out" >&2; die "Couldn't start the live copies' MySQL server, in $dir (above)"; }
+  live_mysql wait_db mysql mysql >/dev/null
+}
+
+live_mysql_secret() { worktree_env_get "$(live_mysql_dir "$LIVE_DB_IMAGE")/.env" "DB_PASSWORD_$LIVE_DB_NAME"; }
+
+# The site's login, with the password on record: made, or set again after a
+# restore (the dumps have no logins in them). In a grant _ means any character, so it's escaped: live_a_com would
+# cover live_axcom too. The limit on connections leaves some for the others.
+live_mysql_login() {
+  local db="${LIVE_DB_NAME//_/\\_}" u="'$LIVE_DB_USER'@'%'" pass
+  pass="$(live_mysql_secret)"
+  [ -n "$pass" ] || return 1
+  # On stdin, not as an argument: the process list would show the password
+  printf '%s\n' "CREATE USER IF NOT EXISTS $u IDENTIFIED BY '$pass';" \
+    "ALTER USER $u IDENTIFIED BY '$pass' WITH MAX_USER_CONNECTIONS 30;" \
+    "GRANT ALL PRIVILEGES ON \`$db\`.* TO $u;" | live_mysql mysql_in mysql '$C'
+}
+
+# A dump from a backup into the live MySQL server, by the login of the site it's
+# of: what's in it is the site's doing, so it's not for root to run
+live_mysql_restore() { # live_mysql_restore DATABASE FILE.gz
+  local d
+  for d in $(live_domains); do
+    live_load "$d"
+    [ "$LIVE_DB_KIND" = "mysql" ] && [ "$LIVE_DB_NAME" = "$1" ] && [ "$(live_mysql_dir "$LIVE_DB_IMAGE")" = "$VHOSTY_SERVICES_DIR" ] || continue
+    printf '%s\n' "CREATE DATABASE IF NOT EXISTS \`$1\`;" | live_mysql mysql_in mysql '$C' && live_mysql_login || return 1
+    gunzip -c "$2" | live_db_load mysql
+    return
+  done
+  warn "no live copy here has the database $1, so it wasn't loaded"
+}
+
+# Drops the site's database and login. The server goes too, once there's nothing
+# in it and no live copy on record uses it.
+live_mysql_drop() { # after live_load
+  local dir d used=0 left
+  dir="$(live_mysql_dir "$LIVE_DB_IMAGE")"
+  [ -f "$dir/compose.yaml" ] || { warn "its MySQL server ($dir) is gone already"; return 0; }
+  live_mysql_up
+  printf '%s\n' "DROP DATABASE IF EXISTS \`$LIVE_DB_NAME\`;" "DROP USER IF EXISTS '$LIVE_DB_USER'@'%';" | live_mysql mysql_in mysql '$C' || return 1
+  for d in $(live_domains); do
+    [ "$d" != "$LIVE_DOMAIN" ] || continue
+    # shellcheck disable=SC2030
+    if ( mine="$dir"; live_load "$d"; [ "$LIVE_DB_KIND" = "mysql" ] && [ "$(live_mysql_dir "$LIVE_DB_IMAGE")" = "$mine" ] ); then used=1; fi
+  done
+  left="$(live_mysql mysql_in mysql '$C -N -e "show databases"' </dev/null)" || return 1
+  left="$(printf '%s\n' "$left" | grep -vxE 'information_schema|performance_schema|mysql|sys' || true)"
+  if [ "$used" = 0 ] && [ -z "$left" ]; then
+    live_mysql dc down --volumes </dev/null >/dev/null 2>&1 || return 1
+    rm -rf -- "$dir"; rmdir "$LIVE_MYSQL_DIR" 2>/dev/null || true
+    ok "removed its database, and the live MySQL server, which nothing else uses"
+  else
+    sed -i "/^DB_PASSWORD_$LIVE_DB_NAME=/d" "$dir/.env"
+    ok "removed its database and login"
+  fi
+}
+
+# The container its database is in
+live_db_container() {
+  case "$LIVE_DB_KIND" in
+    mysql) live_mysql service_container mysql ;;
+    postgres) live_svc service_container db ;;
+  esac
+}
+
+# A port on 127.0.0.1 no live copy has, and nothing listens on
+live_free_port() {
+  local p=48100 taken
+  taken=" $({ cat "$LIVE_CONF_DIR"/*/live.conf "$LIVE_MYSQL_DIR"/*/.env 2>/dev/null || true; } | sed -n 's/^\(LIVE_[A-Z]*\|DB\)_PORT=\([0-9]*\)$/\2/p' | tr '\n' ' ') $LIVE_DB_PORT $LIVE_REDIS_PORT "
+  while [ "$p" -lt 48200 ]; do
+    case "$taken" in *" $p "*) ;; *) [ -n "$(port_owner "$p")" ] || { echo "$p"; return 0; } ;; esac
+    p=$((p + 1))
+  done
+  die "No free port between 48100 and 48199 for the live copy's services"
+}
+
+live_secret() { printf '%s%s' "$(random_key)" "$(random_key)"; }
+
+# compose.yaml from the LIVE_* values, and its passwords, made once
+live_services_write() {
+  local dir env k vol mem
+  dir="$(live_services_dir "$LIVE_DOMAIN")"; env="$dir/.env"
+  mem="$(services_mem_mb)"; mem=$((mem / 4)); [ "$mem" -ge 1024 ] || mem=1024
+  ( umask 077; mkdir -p "$dir"; [ -f "$env" ] || printf '# The passwords of the services in compose.yaml\n' >"$env" )
+  for k in DB_ROOT_PASSWORD DB_PASSWORD REDIS_PASSWORD; do
+    [ -n "$(worktree_env_get "$env" "$k")" ] || worktree_env_set "$env" "$k" "$(live_secret)"
+  done
+  {
+    cat <<EOF
+# Written by vhosty publish: the services of https://$LIVE_DOMAIN, for it alone.
+# Only its Linux user may connect. vhosty unpublish $LIVE_DOMAIN --delete removes them.
+name: vhosty-live-$LIVE_NAME
+
+services:
+EOF
+    if [ "$LIVE_DB_KIND" = "postgres" ]; then
+      vol="$(docker image inspect -f '{{range $k, $v := .Config.Volumes}}{{$k}}{{"\n"}}{{end}}' "$LIVE_DB_IMAGE" 2>/dev/null | grep -E '^/var/lib/postgresql' | head -1 || true)"
+      cat <<EOF
+  db:
+    image: "$LIVE_DB_IMAGE" # as dev's
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: ${mem}m
+    pids_limit: 1000
+    environment:
+      POSTGRES_PASSWORD: \${DB_ROOT_PASSWORD}
+    shm_size: 256m
+    ports: ["127.0.0.1:$LIVE_DB_PORT:5432"]
+    volumes: ["db:${vol:-/var/lib/postgresql/data}"]
+EOF
+    fi
+    # The password goes in a file in the container: as an argument, the process
+    # list would show it
+    [ -z "$LIVE_REDIS_PORT" ] || cat <<EOF
+  redis:
+    image: valkey/valkey:9-alpine # Redis-compatible
+    restart: unless-stopped
+    user: valkey
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 200
+    environment:
+      REDIS_PASSWORD: \${REDIS_PASSWORD}
+    command: ["sh", "-c", "umask 077; printf 'requirepass %s\\\\n' \"\$\$REDIS_PASSWORD\" >/tmp/valkey.conf; exec valkey-server /tmp/valkey.conf --dir /data --save 60 1"]
+    ports: ["127.0.0.1:$LIVE_REDIS_PORT:6379"]
+    volumes: ["redis:/data"]
+EOF
+    printf '\nvolumes:\n'
+    [ "$LIVE_DB_KIND" != "postgres" ] || echo '  db:'
+    [ -z "$LIVE_REDIS_PORT" ] || echo '  redis:'
+  } >"$dir/compose.yaml"
+}
+
+live_services_up() {
+  local out
+  out="$(live_svc dc up -d --quiet-pull 2>&1)" || { printf '%s\n' "$out" >&2; die "Couldn't start the live copy's own services (above). What's made so far is kept. To start over: vhosty unpublish $LIVE_DOMAIN --delete"; }
+}
+
+live_services_secret() { worktree_env_get "$(live_services_dir "$LIVE_DOMAIN")/.env" "$1"; }
+
+# Makes the database the plan says, puts it in ENV, fills it
+live_db_make() { # live_db_make IMPORT ENV
+  local import="$1" env="$2" d="$LIVE_DOMAIN" tmp dir pass where again="To start over: vhosty unpublish $LIVE_DOMAIN --delete"
+  case "$LP_KIND" in
+    none) return 0 ;;
+    sqlite)
+      # With the site's data, not in its database folder: that holds code, which
+      # the running site can't change
+      worktree_env_set "$env" DB_DATABASE "$LP_NAME"
+      LIVE_DB_KIND="sqlite"; LIVE_DB_NAME="$LP_NAME"; live_save "$d"
+      make_tmp dir -d; tmp="$dir/db.sqlite"; : >"$tmp"
+      if [ -n "$LP_SRC" ]; then
+        WT_PARENT="$LIVE_FROM" worktree_sqlite_copy "$LP_SRC" "$tmp" || die "Couldn't copy $LP_SRC. $again"
+      elif [ "$import" != "0" ]; then
+        live_cat_dump "$import" | sqlite3 "$tmp" || die "Couldn't load $import. $again"
+      fi
+      live_put "$tmp" "$LP_NAME" || die "Couldn't put the database in the live copy. $again"
+      rm -f "$tmp"
+      if [ -n "$LP_SRC" ]; then ok "database: a copy of $LIVE_FROM's sqlite file"
+      elif [ "$import" != "0" ]; then ok "database: a sqlite file, loaded from $import"
+      else ok "database: a new sqlite file"; fi
+      return 0 ;;
+  esac
+  LIVE_DB_KIND="$LP_ENGINE"; LIVE_DB_IMAGE="$LP_IMAGE"; LIVE_DB_NAME="$LP_NAME"
+  # MySQL's user names have at most 32 characters
+  LIVE_DB_USER="$LP_NAME"
+  [ ${#LIVE_DB_USER} -le 32 ] || LIVE_DB_USER="$(printf '%s' "$LP_NAME" | cut -c1-23)_$(worktree_hash "$LP_NAME")"
+  if [ "$LP_ENGINE" = "mysql" ]; then
+    live_mysql_up
+    dir="$(live_mysql_dir "$LIVE_DB_IMAGE")"
+    LIVE_DB_PORT="$(worktree_env_get "$dir/.env" DB_PORT)"
+    live_mysql worktree_db_create mysql mysql "$LIVE_DB_NAME" || die "Couldn't create $LIVE_DB_NAME on the live MySQL server. Nothing on it was changed."
+    live_save "$d"
+    worktree_env_set "$dir/.env" "DB_PASSWORD_$LIVE_DB_NAME" "$(live_secret)"
+    live_mysql_login || die "Couldn't create the live copy's database login. $again"
+    pass="$(live_mysql_secret)"; where="on the live MySQL server"
+  else
+    LIVE_DB_PORT="$(live_free_port)" || exit 1
+    live_save "$d"
+    live_services_write
+    info "starting a Postgres of its own ($LP_IMAGE)"
+    live_services_up
+    live_svc wait_db db postgres >/dev/null
+    pass="$(live_services_secret DB_PASSWORD)"; where="in a Postgres of its own"
+    # On stdin, not as an argument: the process list would show the password
+    printf "CREATE ROLE \"%s\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '%s';\n" "$LIVE_DB_USER" "$pass" \
+      | live_svc pg_in db 'psql -U "$U" -d postgres -v ON_ERROR_STOP=1 -q' || die "Couldn't create the live copy's database login. $again"
+    live_svc worktree_db_create postgres db "$LIVE_DB_NAME" "$LIVE_DB_USER" || die "Couldn't create $LIVE_DB_NAME. $again"
+    [ -z "$LP_DEV_DB" ] || live_pg_extensions "$LP_SERVICE" "$LP_DEV_DB" \
+      || warn "couldn't create $LP_DEV_DB's extensions in $LIVE_DB_NAME. A migration that needs one will fail."
+  fi
+  worktree_env_set "$env" DB_HOST 127.0.0.1
+  worktree_env_set "$env" DB_PORT "$LIVE_DB_PORT"
+  worktree_env_set "$env" DB_DATABASE "$LIVE_DB_NAME"
+  worktree_env_set "$env" DB_USERNAME "$LIVE_DB_USER"
+  worktree_env_set "$env" DB_PASSWORD "$pass"
+  if [ -n "$LP_SRC" ]; then
+    info "copying $LP_SRC (read only on $LP_SRC)"
+    live_db_copy "$LP_ENGINE" "$LP_SERVICE" "$LP_SRC" || die "Copying $LP_SRC failed ($LP_SRC wasn't changed). $again"
+    ok "database: $LIVE_DB_NAME $where, a copy of $LP_SRC"
+  elif [ "$import" != "0" ]; then
+    info "loading $import"
+    live_cat_dump "$import" | live_db_load "$LP_ENGINE" || die "Loading $import failed. $again"
+    ok "database: $LIVE_DB_NAME $where, loaded from $import"
+  else
+    ok "database: $LIVE_DB_NAME $where"
+  fi
+}
+
+# SQL on stdin into the live database, as the site's own login: a dump from
+# elsewhere can do no more than the site could. MySQL: the client's own commands
+# (\! runs a program) are off, and what takes an admin is left out: who a view or
+# trigger belongs to, and the old server's place in its replication.
+# Postgres: as its role, so it owns the tables
+live_db_load() { # live_db_load mysql|postgres
+  if [ "$1" = "mysql" ]; then
+    { live_mysql_secret; LC_ALL=C sed -E -e '/^SET @@GLOBAL\.GTID_PURGED/,/;[[:space:]]*$/d' -e '/^SET @@SESSION\.SQL_LOG_BIN/d' \
+        -e '/^(\/\*!50[0-9][0-9][0-9] |CREATE )/ s/DEFINER=(`[^`]*`|[^ `@]+)@(`[^`]*`|[^ `*]+)//'; } \
+      | live_mysql dc exec -T mysql sh -c 'IFS= read -r MYSQL_PWD; export MYSQL_PWD; unset MYSQL_ROOT_PASSWORD
+          C=mysql; command -v mysql >/dev/null 2>&1 || C=mariadb
+          exec $C -u"$1" -h127.0.0.1 --binary-mode --local-infile=0 "$2"' sh "$LIVE_DB_USER" "$LIVE_DB_NAME"
+  else
+    { printf 'SET ROLE "%s";\n' "$LIVE_DB_USER"; cat; } \
+      | live_svc pg_in db 'psql -U "$U" -d "$1" -v ON_ERROR_STOP=1 -q >/dev/null' "$LIVE_DB_NAME"
+  fi
+}
+
+# From a docker service to the live one. It only reads dev's: one transaction's
+# snapshot, as worktree_db_copy does (which says what's left out, and why)
+live_db_copy() { # live_db_copy ENGINE SERVICE DATABASE
+  case "$1" in
+    mysql)
+      mysql_in "$2" 'G=""; if $DUMP --help 2>/dev/null | grep -q -- "--set-gtid-purged"; then G="--set-gtid-purged=OFF"; fi
+        $DUMP $G --single-transaction --quick --skip-triggers --skip-routines --skip-events --hex-blob "$1"' "$3" </dev/null | live_db_load mysql ;;
+    postgres)
+      pg_in "$2" 'pg_dump -U "$U" --no-owner --no-privileges --no-comments "$1"' "$3" </dev/null \
+        | awk '!d && /^COPY / { d = 1 } !d && /^CREATE SCHEMA / { sub(/^CREATE SCHEMA /, "CREATE SCHEMA IF NOT EXISTS ") } { print }' \
+        | live_db_load postgres ;;
+  esac
+}
+
+# Dev's extensions, each in its own schema: a migration needs them, and the
+# site's role can't create them. Except those that reach other servers or files.
+live_pg_extensions() { # live_pg_extensions SERVICE DATABASE
+  local rows
+  rows="$(pg_in "$1" 'psql -U "$U" -d "$1" -Atc "select quote_ident(e.extname) || chr(124) || quote_ident(n.nspname) from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname not in ('"'plpgsql', 'dblink', 'postgres_fdw', 'file_fdw'"') order by e.oid"' "$2" </dev/null)" || return 1
+  [ -n "$rows" ] || return 0
+  printf '%s\n' "$rows" | while IFS='|' read -r e s; do
+    case "$s" in public|pg_*) ;; *) printf 'CREATE SCHEMA IF NOT EXISTS %s AUTHORIZATION "%s";\n' "$s" "$LIVE_DB_USER" ;; esac
+    printf 'CREATE EXTENSION IF NOT EXISTS %s WITH SCHEMA %s CASCADE;\n' "$e" "$s"
+  done | live_svc pg_in db 'psql -U "$U" -d "$1" -v ON_ERROR_STOP=1 -q' "$LIVE_DB_NAME"
+}
+
+live_uses_redis() { # live_uses_redis ENV
+  local k
+  for k in QUEUE_CONNECTION CACHE_STORE CACHE_DRIVER SESSION_DRIVER BROADCAST_CONNECTION BROADCAST_DRIVER; do
+    [ "$(worktree_env_get "$1" "$k")" != "redis" ] || return 0
+  done
+  return 1
+}
+
+# A Redis of its own, if it uses one and has none yet: in ENV, and running
+live_redis_make() { # live_redis_make ENV [1: whatever ENV says]
+  local env="$1"
+  [ -z "$LIVE_REDIS_PORT" ] || return 0
+  [ "${2:-0}" = "1" ] || live_uses_redis "$env" || return 0
+  need_docker
+  LIVE_REDIS_PORT="$(live_free_port)" || exit 1
+  live_save "$LIVE_DOMAIN"
+  live_services_write
+  live_services_up
+  worktree_env_set "$env" REDIS_HOST 127.0.0.1
+  worktree_env_set "$env" REDIS_PORT "$LIVE_REDIS_PORT"
+  worktree_env_set "$env" REDIS_PASSWORD "$(live_services_secret REDIS_PASSWORD)"
+  [ -z "$(worktree_env_get "$env" REDIS_USERNAME)" ] || worktree_env_set "$env" REDIS_USERNAME null
+  [ -z "$(worktree_env_get "$env" REDIS_URL)" ] || worktree_env_set "$env" REDIS_URL ""
+  ok "Redis of its own (Valkey)"
+}
+
+# In vhosty services backup: a folder per live copy with services, next to the
+# others (live/<domain>/services-<date>), and one per live MySQL server
+# (live/mysql-8-4/...)
+live_backup() { # live_backup ROOT
+  local d dir rc=0
+  for d in $(live_domains); do
+    dir="$(live_services_dir "$d")"
+    [ -f "$dir/compose.yaml" ] || continue
+    echo
+    ( VHOSTY_SERVICES_DIR="$dir"; LIVE_BACKUP="$d"; cmd_services_backup --to "$1/live/$d" ) || { bad "$d wasn't backed up"; rc=1; }
+  done
+  for dir in "$LIVE_MYSQL_DIR"/*/; do
+    [ -f "${dir}compose.yaml" ] || continue
+    dir="${dir%/}"
+    echo
+    ( VHOSTY_SERVICES_DIR="$dir"; LIVE_BACKUP="${dir##*/}"; cmd_services_backup --to "$1/live/${dir##*/}" ) || { bad "the live copies' MySQL server (${dir##*/}) wasn't backed up"; rc=1; }
+  done
+  return "$rc"
+}
+
+# The live copy's .env: dev's, made production. Values are never printed.
+live_env_setup() { # live_env_setup DEV_DIR ENV
+  local dev="$1" env="$2" from key cur
+  if [ -f "$dev/.env" ]; then cat "$dev/.env" >"$env"; from="$LIVE_FROM's .env"
+  elif [ -f "$LIVE_DIR/.env.example" ]; then live_run cat .env.example >"$env" </dev/null; from=".env.example"
+  else return 0; fi
+  live_is_laravel "$LIVE_DIR" || { ok ".env from $from"; return 0; }
+  worktree_env_set "$env" APP_ENV production
+  worktree_env_set "$env" APP_DEBUG false
+  worktree_env_set "$env" APP_URL "https://$LIVE_DOMAIN"
+  worktree_env_set "$env" APP_KEY "base64:$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
+  worktree_env_set "$env" LOG_LEVEL warning
+  for key in REDIS_PREFIX:-database- CACHE_PREFIX:-cache-; do
+    worktree_env_set "$env" "${key%%:*}" "$LIVE_NAME${key#*:}"
+  done
+  cur="$(worktree_env_get "$env" SESSION_DOMAIN)"
+  if [ -n "$cur" ] && [ "$cur" != "null" ]; then worktree_env_set "$env" SESSION_DOMAIN null; fi
+  ok ".env from $from: APP_ENV=production, APP_DEBUG=false, APP_URL=https://$LIVE_DOMAIN, a new APP_KEY"
+}
+
+# What still looks like dev in a live copy's .env. Names, never values.
+live_env_warnings() { # live_env_warnings ENV
+  local env="$1" mailer host keys
+  [ -s "$env" ] || return 0
+  mailer="$(worktree_env_get "$env" MAIL_MAILER)"; host="$(worktree_env_get "$env" MAIL_HOST)"
+  case "$mailer:$host:$(worktree_env_get "$env" MAIL_PORT)" in
+    log:*|array:*) warn "MAIL_MAILER=$mailer: mail is written to the log, not sent" ;;
+    *:127.0.0.1:1025|*:localhost:1025|*:mailpit:*|*:mailhog:*) warn "mail is set to go to Mailpit (MAIL_HOST, MAIL_PORT), which a live copy can't reach: set a real mailer" ;;
+  esac
+  keys="$(awk -v dom="$VHOSTY_DOMAIN" '
+    /^[ \t]*#/ { next }
+    { i = index($0, "="); if (!i) next; k = substr($0, 1, i - 1); v = substr($0, i + 1); sub(/^[ \t]*(export[ \t]+)?/, "", k)
+      if (v ~ /(sk|pk|rk)_test_/ || v ~ /localhost|127\.0\.0\.1:[0-9]/ || index(v, "." dom)) printf "%s ", k }' "$env")"
+  [ -z "$keys" ] || warn "these .env settings still look like dev (test keys, localhost or .$VHOSTY_DOMAIN addresses): ${keys% }. A live copy can't reach this machine's other services (search, S3 storage) or your tailnet."
+  info "To change its .env: vhosty deploy $LIVE_DOMAIN --env"
+}
+
+# The first deploy script, written for what's in the live copy
+live_write_script() { # after live_load
+  local d="$LIVE_DOMAIN" f dir="$LIVE_DIR" pm=""
+  f="$(live_script "$d")"
+  [ ! -f "$f" ] || return 0
+  if [ -f "$dir/package.json" ] && live_run cat package.json </dev/null 2>/dev/null | jq -e '.scripts.build' >/dev/null 2>&1; then
+    if [ -f "$dir/pnpm-lock.yaml" ]; then pm="pnpm install --frozen-lockfile
+pnpm run build"
+    elif [ -f "$dir/yarn.lock" ]; then pm="yarn install --frozen-lockfile
+yarn build"
+    elif [ -f "$dir/bun.lock" ] || [ -f "$dir/bun.lockb" ]; then pm="bun install --frozen-lockfile
+bun run build"
+    elif [ -f "$dir/package-lock.json" ]; then pm="npm ci
+npm run build"
+    else pm="npm install
+npm run build"; fi
+  fi
+  {
+    cat <<EOF
+# Deploy script for $d. \`vhosty deploy $d\` runs it in
+# $dir, and stops at the first command that fails.
+# Change it with: vhosty deploy $d --edit
+# It runs as the site's own user, in its sandbox: no sudo, none of your files, and
+# of this machine's services only the site's own database and Redis.
+# \$VHOSTY_FIRST_DEPLOY is 1 the first time (vhosty publish), for steps such as seeding.
+EOF
+    if [ -n "$LIVE_REPO" ]; then printf '\ngit pull --ff-only origin "$VHOSTY_BRANCH"\n'; fi
+    if [ -f "$dir/composer.json" ]; then printf '\ncomposer install --no-dev --no-interaction --prefer-dist --optimize-autoloader\n'; fi
+    if [ -n "$pm" ]; then printf '\n%s\n' "$pm"; fi
+    if live_is_laravel "$dir"; then
+      cat <<'EOF'
+
+# php artisan down --retry=15     # maintenance mode while it runs, if you want it
+php artisan migrate --force
+[ -e public/storage ] || php artisan storage:link
+php artisan optimize
+php artisan queue:restart
+# php artisan up
+EOF
+    fi
+  } >"$f"
+  # Read by the site's user, through a mount of its own. The folder is yours alone.
+  chmod 644 "$f"
+}
+
+# After a deploy, as the site's user: the code is for that user alone, with only
+# what's served left for the public's Caddy (no .env, whatever the config says).
+# Then what vhosty keeps on record, so status and doctor needn't ask again.
+live_settle() { # after live_load
+  local out dir k v
+  # shellcheck disable=SC2016
+  out="$(live_run sh -uc '
+    if [ -f public/index.php ] || [ -f artisan ] || [ ! -f index.html ]; then
+      chmod 711 .
+      for f in * .[!.]*; do
+        [ -e "$f" ] && [ ! -L "$f" ] || continue
+        case "$f" in public) chmod o+rx "$f" ;; storage) chmod o=x "$f" ;; *) chmod o= "$f" ;; esac
+      done
+      if [ -d storage/app ]; then
+        for f in storage/* storage/app/*; do
+          [ -e "$f" ] && [ ! -L "$f" ] || continue
+          case "$f" in storage/app) chmod o=x "$f" ;; storage/app/public) chmod o+rx "$f" ;; *) chmod o= "$f" ;; esac
+        done
+      fi
+    else
+      chmod 755 .   # Caddy opens the folder it serves
+      for f in .[!.]*; do
+        [ -e "$f" ] && [ ! -L "$f" ] && [ "$f" != .well-known ] || continue
+        chmod o= "$f"
+      done
+    fi
+    for f in .env config/queue.php; do
+      [ ! -f "$f" ] || printf "%s=%s\n" "$f" "$(base64 -w0 <"$f")"
+    done
+    [ ! -d .git ] || printf "commit=%s\n" "$(git rev-parse --short HEAD)"
+  ' settle </dev/null)" || { warn "couldn't set the live copy's permissions"; return 1; }
+  make_tmp dir -d
+  mkdir -p "$dir/config"; : >"$dir/artisan"
+  LIVE_DEPLOY_COMMIT=""; LIVE_QUEUE=""; LIVE_APP_ENV=""; LIVE_APP_DEBUG=""
+  while IFS='=' read -r k v; do
+    case "$k" in
+      .env|config/queue.php) printf '%s' "$v" | base64 -d >"$dir/$k" 2>/dev/null || true ;;
+      commit) case "$v" in *[!0-9a-f]*) ;; *) LIVE_DEPLOY_COMMIT="$v" ;; esac ;;
+    esac
+  done <<EOF
+$out
+EOF
+  if live_is_laravel "$LIVE_DIR" && [ -f "$dir/.env" ]; then
+    if live_has_queue "$dir"; then LIVE_QUEUE="yes"; fi
+    LIVE_APP_ENV="$(worktree_env_get "$dir/.env" APP_ENV)"
+    LIVE_APP_DEBUG="$(worktree_env_get "$dir/.env" APP_DEBUG)"
+  fi
+  rm -rf -- "$dir"
+}
+
+live_plain() { LC_ALL=C sed -u 's/[\x00-\x08\x0b-\x1f\x7f]//g'; }   # no terminal codes: the app's text, not yours
+
+# Runs the deploy script. Its output goes to the screen and the deploy log.
+live_deploy() { # live_deploy DOMAIN FIRST
+  local d="$1" first="$2" rc=0 log
+  live_load "$d"
+  log="$(live_log "$d")"
+  mkdir -p "$LOG_DIR"
+  step "deploy $d"
+  live_fetch || die "Couldn't fetch $LIVE_BRANCH from $(live_url_plain "$LIVE_REPO"). Nothing was deployed."
+  chmod 644 "$(live_script "$d")"
+  printf '\n== %s deploy%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$([ "$first" != "1" ] || echo " (first)")" >>"$log"
+  # The script is sourced by a bash of its own, so a failing line can say which
+  live_run env VHOSTY_DOMAIN="$d" VHOSTY_BRANCH="$LIVE_BRANCH" VHOSTY_LIVE_DIR="$LIVE_DIR" \
+    VHOSTY_SITE="$LIVE_NAME" VHOSTY_FIRST_DEPLOY="$first" \
+    bash -euo pipefail -c 'trap '"'"'echo "vhosty: the deploy script failed at line $LINENO: $BASH_COMMAND" >&2'"'"' ERR; . "$1"' deploy /opt/vhosty/deploy.sh \
+    </dev/null 2>&1 | tee -a "$log" || rc=$?
+  live_settle || rc=1
+  LIVE_DEPLOY_AT="$(date +%s)"
+  if [ "$rc" = "0" ]; then LIVE_DEPLOY_RESULT="ok"; else LIVE_DEPLOY_RESULT="failed"; fi
+  live_save "$d"
+  # A deploy can change what it is: a queue turned on, PHP where a page was
+  config_in_sync || cmd_rebuild >/dev/null
+  live_load "$d"
+  [ "$rc" = "0" ] || return 1
+  ok "deployed $d${LIVE_DEPLOY_COMMIT:+ at $LIVE_DEPLOY_COMMIT}"
+}
+
+# A folder the running site may write to: it goes into systemd units
+live_check_writable() { # live_check_writable DIR
+  case "/$1/" in *//*|*/../*|*/./*|*[!A-Za-z0-9._/-]*) die "--writable: '$1' should be a folder inside the site, such as public/uploads" ;; esac
+  case "${1%/}" in ""|public) die "--writable: with '$1', a hacked site could replace its own pages. Name the folder in it that the site writes to, such as public/uploads" ;; esac
+}
+
+# Makes the live copy: its user, code, site, .env, database, deploy script, first deploy
+live_create() { # live_create DOMAIN SITE BRANCH COPY IMPORT WRITABLE REDIS
+  local d="$1" site="$2" branch="$3" copy="$4" import="$5" writable="$6" redis="$7" dev name php ini ext root env w
+  local again="To start over: vhosty unpublish $d --delete"
+  dev="$(site_folder "$site")" || die "No site '$site'. Run: vhosty sites"
+  site_load "$site"   # here too: site_folder ran in a subshell
+  [ -z "$SITE_LIVE" ] || die "'$site' is itself the live copy of $SITE_LIVE. Publish the dev site instead."
+  php="$SITE_PHP"; ini="$SITE_INI"; ext="$SITE_EXT"
+  name="$(live_name "$d")"
+  valid_name "$name" && [ ${#name} -le 63 ] || die "$d makes too long a private name ($name)"
+  [ ! -f "$(site_file "$name")" ] && [ ! -f "$(proxy_file "$name")" ] && [ -z "$(parked_dir_for "$name" 2>/dev/null || true)" ] \
+    || die "The private name for $d, $name.$VHOSTY_DOMAIN, is taken by a site or proxy already"
+  root="$(live_root "$d")"
+  [ ! -e "$root" ] || die "$root is there already, though vhosty has no live copy of $d on record. Once you're sure nothing needs it: sudo rm -rf $root"
+  live_source "$dev" "$branch"
+  [ "$import" = "0" ] || live_check_dump "$import"
+  live_db_plan "$d" "$dev" "$copy" "$import"
+
+  step "live copy of $site for $d"
+  live_load ""
+  LIVE_DOMAIN="$d"; LIVE_NAME="$name"; LIVE_USER="$(live_user_name "$name")"; LIVE_DIR="$root/app"; LIVE_FROM="$site"; LIVE_STATE="staged"
+  [ "$SRC_KIND" = "copy" ] || LIVE_REPO="$SRC_URL"
+  LIVE_BRANCH="$SRC_BRANCH"; LIVE_WRITABLE="$writable"
+  ! id -u "$LIVE_USER" >/dev/null 2>&1 || die "There's already a user $LIVE_USER on this machine, though vhosty has no live copy of $d on record. Once you're sure nothing needs it: sudo userdel $LIVE_USER"
+  ( umask 077; mkdir -p "$(live_dir_conf "$d")" )
+  live_fetch || { rm -rf -- "$(live_dir_conf "$d")"; die "Couldn't fetch $SRC_BRANCH from $(live_url_plain "$SRC_URL")"; }
+  root_notice "making a user for $d, and its folder in $SRV_DIR"
+  live_make_home
+  # On record from here, so unpublish --delete can undo whatever follows
+  live_save "$d"
+  site_load "$name"
+  SITE_PATH="$LIVE_DIR"; SITE_LINKED="yes"; SITE_PHP="$php"; SITE_INI="$ini"; SITE_EXT="$ext"; SITE_LIVE="$d"
+  site_save "$name"
+  ok "user $LIVE_USER, folder $root"
+  # Its firewall rules, before anything runs as that user
+  cmd_rebuild >/dev/null
+  live_load "$d"
+  case "$SRC_KIND" in
+    remote|local)
+      live_run git clone --quiet --no-hardlinks --branch "$SRC_BRANCH" -- "$root/repo.git" . </dev/null || die "Couldn't clone the code into the live copy. $again"
+      ok "cloned $([ "$SRC_KIND" = "local" ] && echo "$site's committed work" || live_url_plain "$SRC_URL"), branch $SRC_BRANCH" ;;
+    copy)
+      tar -C "$dev" --exclude=.git --exclude=.env --exclude=vendor --exclude=node_modules --exclude='./storage/logs/*' \
+        --exclude='./storage/framework/*/*' --mode='u+rwX,go+rX,go-w' -cf - . | live_run tar -xf - --no-same-owner || die "Couldn't copy $dev. $again"
+      ok "copied $dev (not a git checkout: vhosty deploy won't pull)" ;;
+  esac
+  ok "private preview: https://$name.$VHOSTY_DOMAIN"
+  # Those most apps write to. The rest of the code is read-only to the running site.
+  for w in storage var cache tmp; do
+    [ "$w" = "storage" ] || ! live_is_laravel "$LIVE_DIR" || break
+    if [ -d "$LIVE_DIR/$w" ]; then LIVE_WRITABLE="$LIVE_WRITABLE${LIVE_WRITABLE:+ }$w"; fi
+  done
+  live_save "$d"
+  make_tmp env
+  live_env_setup "$dev" "$env"
+  if [ -s "$env" ]; then
+    live_db_make "$import" "$env"
+    live_redis_make "$env" "$redis"
+    live_put "$env" .env || die "Couldn't write the live copy's .env. $again"
+  fi
+  live_write_script
+  ok "deploy script: $(live_script "$d") (vhosty deploy $d --edit)"
+  # The rebuild opens the firewall to its own database
+  cmd_rebuild >/dev/null
+  if ! live_deploy "$d" 1; then
+    die "The live copy is made, but its first deploy failed (above; the log: $(live_log "$d")). Nothing is public. Fix it, then: vhosty deploy $d. $again"
+  fi
+  live_env_warnings "$env"
+  rm -f "$env"
+  if [ "$copy$import" != "00" ] && live_is_laravel "$LIVE_DIR"; then
+    warn "it has a new APP_KEY. Data encrypted with the old one (encrypted casts, Crypt) won't decrypt: put the old key in APP_KEY, or in APP_PREVIOUS_KEYS (vhosty deploy $d --env), then: vhosty deploy $d"
+  fi
+}
+
+# Asks the public listener for the domain, as cloudflared will
+live_probe() { # live_probe DOMAIN → the HTTP status
+  curl -s -o /dev/null -w '%{http_code}' --max-time 15 -H "Host: $1" "http://127.0.0.1:$PUBLIC_PORT/" 2>/dev/null || true
+}
+
+live_go_public() { # live_go_public DOMAIN WWW OVERWRITE
+  local d="$1" www="$2" overwrite="$3" code
+  live_load "$d"
+  install_cloudflared
+  cf_zone_of "$d"
+  local new_www="no" other
+  # www only at a zone's apex: Cloudflare's certificate covers one level down
+  if [ "$www" = "1" ] && [ "$d" = "$CFZ_NAME" ]; then new_www="yes"; fi
+  # www.<apex> as a live copy of its own, and the apex's www: one or the other
+  case "$d" in
+    www.*)
+      other="${d#www.}"
+      ( live_load "$other"; [ "$LIVE_WWW" = "yes" ] ) && die "$other publishes www.$other already, as a redirect. Publish $other with --no-www first (vhosty unpublish $other, then vhosty publish $other --no-www)." ;;
+  esac
+  if [ "$new_www" = "yes" ] && [ -f "$(live_file "www.$d")" ]; then
+    info "www.$d is a live copy of its own, so $d leaves it alone"
+    new_www="no"
+  fi
+  if [ "$LIVE_STATE" = "public" ] && [ "$new_www" != "$LIVE_WWW" ]; then
+    die "$d is public with www $([ "$LIVE_WWW" = "yes" ] && echo "published" || echo "left alone"). To change that: vhosty unpublish $d, then publish it again$([ "$new_www" = "no" ] && echo " with --no-www")."
+  fi
+  cf_tunnel_ensure "$CFZ_ACCOUNT"
+  LIVE_ZONE="$CFZ_ID"; LIVE_WWW="$new_www"
+  step "DNS"
+  live_dns_check "$d" "$overwrite"
+  # Recorded before DNS changes, so unpublish can always undo a publish that
+  # stops partway. Caddy serves it only once it's public.
+  LIVE_ZONE="$CFZ_ID"; LIVE_WWW="$new_www"
+  [ "$LIVE_STATE" = "public" ] || LIVE_STATE="publishing"
+  live_save "$d"
+  live_dns_publish "$d" "$overwrite"
+  LIVE_STATE="public"
+  live_save "$d"
+  cmd_rebuild >/dev/null
+  live_load "$d"   # the rebuild reads every live copy's settings
+  code="$(live_probe "$d")"
+  case "$code" in
+    404) warn "the live copy answers 404 at / (fine if the app has no home page)" ;;
+    5*|000|"") warn "the live copy answers ${code:-nothing} at /. Check: vhosty logs $LIVE_NAME, vhosty logs live-$LIVE_NAME, and vhosty status" ;;
+  esac
+  ok "${B}$d is public at https://$d${N}$([ "$LIVE_WWW" != "yes" ] || echo " (and www, which redirects there)")"
+  info "Cloudflare can take a minute to answer for a name it hasn't seen. A browser that cached the old address catches up as its DNS cache expires."
+}
+
+# --- Commands ------------------------------------------------------------------
+need_publish() {
+  need_unpublish
+  sites_on || die "Publishing serves vhosty's own sites. Run: vhosty enable sites"
+}
+
+# What unpublishing needs: it has to work whatever the machine serves now
+need_unpublish() {
+  need_config
+  is_linux || die "Publishing is Linux-only for now"
+  [ "${VHOSTY_DNS:-cloudflare}" = "cloudflare" ] || die "Publishing goes through a Cloudflare Tunnel, so it needs vhosty's Cloudflare token (VHOSTY_DNS=cloudflare)"
+  command -v jq >/dev/null 2>&1 || die "Publishing needs jq (sudo apt install jq)"
+  command -v git >/dev/null 2>&1 || die "Publishing needs git"
+  [ "$(id -u)" = 0 ] || command -v sudo >/dev/null 2>&1 || die "Publishing needs sudo: each live copy has a Linux user of its own"
+  { command -v systemd-run && { command -v nft || [ -x /usr/sbin/nft ]; }; } >/dev/null 2>&1 \
+    || die "Publishing needs systemd and nftables, for the live copies' sandbox and firewall (sudo apt install nftables)"
+  live_refuse_unmoved
+}
+
+cmd_publish() {
+  local usage="Usage: vhosty publish [<domain> [site] [--stage] [--branch B] [--copy-db | --import-db FILE] [--no-www] [--overwrite-dns] [--writable DIR] [--redis]]"
+  local d="" site="" stage=0 branch="" copy=0 import=0 www=1 overwrite=0 writable="" redis=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --stage) stage=1; shift ;;
+      --branch) [ -n "${2:-}" ] || die "$usage"; branch="$2"; shift 2 ;;
+      --copy-db) copy=1; shift ;;
+      --import-db) [ -n "${2:-}" ] || die "$usage"; import="$2"; shift 2 ;;
+      --no-www) www=0; shift ;;
+      --overwrite-dns) overwrite=1; shift ;;
+      --writable) [ -n "${2:-}" ] || die "$usage"; live_check_writable "$2"; writable="$writable${writable:+ }$2"; shift 2 ;;
+      --redis) redis=1; shift ;;
+      -h|--help) echo "$usage"; return 0 ;;
+      -*) die "$usage" ;;
+      *) if [ -z "$d" ]; then d="$(lower "$1")"; elif [ -z "$site" ]; then site="$(lower "$1")"; else die "$usage"; fi; shift ;;
+    esac
+  done
+  if [ -z "$d" ]; then cmd_published; return 0; fi
+  need_publish
+  valid_domain "$d" || die "'$d' isn't a domain name"
+  [ "$copy$import" = "00" ] || [ "$copy" = "0" ] || [ "$import" = "0" ] || die "--copy-db and --import-db: one or the other"
+  case "$import" in 0) ;; /*) ;; *) import="$PWD/$import" ;; esac
+  live_load "$d"
+  if [ -n "$LIVE_DOMAIN" ]; then
+    [ -z "$site" ] || [ "$site" = "$LIVE_FROM" ] || die "$d is already the live copy of $LIVE_FROM. To publish $site there instead: vhosty unpublish $d --delete first"
+    [ -z "$branch$writable" ] && [ "$copy$import$redis" = "000" ] || die "$d has a live copy already, so --branch, --copy-db, --import-db, --writable and --redis don't apply. To start over: vhosty unpublish $d --delete"
+    [ -d "$LIVE_DIR" ] || die "$d's live copy, $LIVE_DIR, is gone. To start over: vhosty unpublish $d --delete"
+    [ "$LIVE_STATE" != "deleting" ] || die "Removing $d's live copy stopped partway. Finish it: vhosty unpublish $d --delete"
+    if [ "$stage" = "1" ]; then
+      [ "$LIVE_STATE" != "publishing" ] || die "A publish of $d stopped partway. Finish it (vhosty publish $d) or undo it (vhosty unpublish $d)."
+      if [ "$LIVE_STATE" = "public" ]; then die "$d is public. To take it off the internet and keep the copy: vhosty unpublish $d"; fi
+      ok "$d is staged already: https://$LIVE_NAME.$VHOSTY_DOMAIN"; return 0
+    fi
+  else
+    if [ -z "$site" ]; then site="$(site_from_dir "$PWD")" || die "Which site? vhosty publish $d <site>, or run it inside the site's folder"; fi
+    valid_name "$site" || die "'$site' isn't a site name"
+    live_create "$d" "$site" "$branch" "$copy" "$import" "$writable" "$redis"
+    if [ "$stage" = "1" ]; then
+      ok "${B}staged${N}: try it at https://$LIVE_NAME.$VHOSTY_DOMAIN. Make it public with: vhosty publish $d"
+      return 0
+    fi
+  fi
+  live_go_public "$d" "$www" "$overwrite"
+}
+
+cmd_unpublish() {
+  local usage="Usage: vhosty unpublish <domain> [--delete [--yes]]"
+  local d="" delete=0 yes=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --delete) delete=1; shift ;;
+      -y|--yes) yes=1; shift ;;
+      -h|--help) echo "$usage"; return 0 ;;
+      -*) die "$usage" ;;
+      *) [ -z "$d" ] || die "$usage"; d="$(lower "$1")"; shift ;;
+    esac
+  done
+  [ -n "$d" ] || die "$usage"
+  need_unpublish
+  live_load "$d"
+  [ -n "$LIVE_DOMAIN" ] || die "Nothing is published at $d. Run: vhosty published"
+  # Public, or a publish that stopped partway: DNS is put back either way
+  if { [ "$LIVE_STATE" != "staged" ] && [ "$LIVE_STATE" != "deleting" ]; } || [ -n "$LIVE_ZONE" ] || [ -f "$(live_dns_old "$d")" ]; then
+    step "taking $d off the internet"
+    load_token
+    live_dns_unpublish "$d" || die "Stopped there. What's left to put back is saved in $(live_dns_old "$d"); run this again to retry."
+    LIVE_STATE="staged"; LIVE_ZONE=""
+    live_save "$d"
+    cmd_rebuild >/dev/null
+    live_load "$d"
+    if [ "$delete" = "1" ]; then
+      ok "$d is no longer public"
+    else
+      ok "$d is no longer public. The live copy stays: https://$LIVE_NAME.$VHOSTY_DOMAIN"
+    fi
+  elif [ "$delete" = "0" ]; then
+    die "$d isn't public (it's staged). To remove its live copy: vhosty unpublish $d --delete"
+  fi
+  [ "$delete" = "1" ] || return 0
+  live_delete "$d" "$yes"
+}
+
+live_delete() { # live_delete DOMAIN YES
+  local d="$1" yes="$2" what root dir
+  live_load "$d"
+  [ ! -f "$(live_dns_old "$d")" ] || die "$(live_dns_old "$d") still holds DNS records to put back, and removing the live copy would lose them. Run: vhosty unpublish $d"
+  root="$(live_root "$d")"; dir="$(live_services_dir "$d")"
+  # These go to root as arguments
+  valid_domain "$d" || die "'$d' isn't a domain name"
+  [ "$LIVE_USER" = "$(live_user_name "$LIVE_NAME")" ] && [ "$LIVE_NAME" = "$(live_name "$d")" ] || die "$(live_file "$d") doesn't name the user and folder vhosty makes for $d. Not removing anything."
+  what="the folder $root"
+  case "$LIVE_DB_KIND" in
+    sqlite) what="$what (its sqlite database is in there)" ;;
+    mysql|postgres) what="$what, its $LIVE_DB_KIND database" ;;
+  esac
+  what="$what$([ -z "$LIVE_REDIS_PORT" ] || echo ", its Redis"), its deploy script and the user $LIVE_USER"
+  warn "This removes $what."
+  if [ "$yes" != "1" ]; then
+    [ -t 0 ] || die "Not removing anything without a yes. Add --yes if you mean it."
+    confirm "Remove them?" N || die "Kept everything."
+  fi
+  if [ -f "$dir/compose.yaml" ]; then
+    need_docker
+    live_svc dc down --volumes </dev/null >/dev/null 2>&1 || die "Couldn't remove the database's containers. Nothing else was removed. See: docker compose --project-directory $dir ps"
+    rm -f "$dir/compose.yaml"
+    ok "removed its own services and their data"
+  fi
+  if [ "$LIVE_DB_KIND" = "mysql" ]; then
+    need_docker
+    live_mysql_drop || die "Couldn't remove its database from the live MySQL server. To try again: vhosty unpublish $d --delete"
+  fi
+  # Its services and rules go before its files and its user. The record goes
+  # last, so this can be run again if it stops partway.
+  LIVE_STATE="deleting"; live_save "$d"
+  rm -f "$(site_file "$LIVE_NAME")"
+  cmd_rebuild >/dev/null
+  live_load "$d"
+  root_notice "removing $root and the user $LIVE_USER"
+  # shellcheck disable=SC2016
+  as_root sh -euc '
+    PATH="$PATH:/usr/sbin:/sbin"
+    u="$1" root="$2"
+    systemctl stop "vhosty-run-$3-*" 2>/dev/null || true
+    if id -u "$u" >/dev/null 2>&1; then
+      pkill -KILL -u "$u" || true
+      sleep 1
+    fi
+    rm -rf --one-file-system -- "$root"
+    ! id -u "$u" >/dev/null 2>&1 || userdel "$u"
+    rmdir "${root%/*}" 2>/dev/null || true
+  ' remove "$LIVE_USER" "$root" "$LIVE_NAME" || die "Couldn't remove $root and $LIVE_USER. To try again: vhosty unpublish $d --delete"
+  rm -f "$LOG_DIR/live-$LIVE_NAME.log"* "$LOG_DIR/queue-$LIVE_NAME.log"* "$LOG_DIR/schedule-$LIVE_NAME.log"*
+  rm -rf -- "$(live_dir_conf "$d")"
+  ok "removed the live copy of $d"
+}
+
+cmd_deploy() {
+  local usage="Usage: vhosty deploy <domain> [--edit | --show | --env] [--force]"
+  local d="" mode="run" force=0 dirty
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --edit) mode="edit"; shift ;;
+      --show) mode="show"; shift ;;
+      --env) mode="env"; shift ;;
+      -f|--force) force=1; shift ;;
+      -h|--help) echo "$usage"; return 0 ;;
+      -*) die "$usage" ;;
+      *) [ -z "$d" ] || die "$usage"; d="$(lower "$1")"; shift ;;
+    esac
+  done
+  [ -n "$d" ] || die "$usage"
+  need_publish
+  live_load "$d"
+  [ -n "$LIVE_DOMAIN" ] || die "$d has no live copy. Make one: vhosty publish $d <site>"
+  [ "$LIVE_STATE" != "deleting" ] || die "Removing $d's live copy stopped partway. Finish it: vhosty unpublish $d --delete"
+  case "$mode" in
+    env) live_env_edit; return 0 ;;
+    show) cat "$(live_script "$d")"; return 0 ;;
+    edit) ${VISUAL:-${EDITOR:-vi}} "$(live_script "$d")"; return 0 ;;
+  esac
+  [ -d "$LIVE_DIR" ] || die "$d's live copy, $LIVE_DIR, is gone. To start over: vhosty unpublish $d --delete"
+  if [ -n "$LIVE_REPO" ] && [ "$force" = "0" ]; then
+    root_notice "deploying as $d's own user"
+    dirty="$(live_run git status --porcelain --untracked-files=no </dev/null 2>/dev/null | live_plain | head -5)"
+    [ -z "$dirty" ] || die "The live copy has changes that aren't committed, which the pull could lose or trip over:
+$dirty
+Commit them in the dev site and push, or drop them (vhosty run $d git checkout -- .). To deploy anyway: --force"
+  fi
+  live_deploy "$d" 0 || die "The deploy script failed (above; the log: $(live_log "$d")). Deploys run in place, so the site is as the failed step left it."
+}
+
+# Opens the live copy's .env in your editor: a copy of it, as the file is its user's
+live_env_edit() { # after live_load
+  local dir env
+  make_tmp dir -d
+  env="$dir/.env"
+  live_run sh -c '[ ! -f .env ] || cat .env' </dev/null >"$env" || die "Couldn't read the live copy's .env"
+  cp "$env" "$env.was"
+  ${VISUAL:-${EDITOR:-vi}} "$env" || die "The editor failed, so nothing was changed"
+  if cmp -s "$env" "$env.was"; then ok "no changes"; return 0; fi
+  live_redis_make "$env"
+  live_put "$env" .env || die "Couldn't write the live copy's .env"
+  rm -f "$env" "$env.was"
+  ok "saved. It takes effect with the next deploy: vhosty deploy $LIVE_DOMAIN"
+}
+
+# A command in a live copy, as its user, in its sandbox
+cmd_run() {
+  local usage="Usage: vhosty run <domain> <command> [args...]   (vhosty run example.com php artisan about)"
+  local d rc=0
+  case "${1:-}" in -h|--help) echo "$usage"; return 0 ;; ""|-*) die "$usage" ;; esac
+  d="$(lower "$1")"; shift
+  [ $# -gt 0 ] || die "$usage"
+  need_publish
+  live_load "$d"
+  [ -n "$LIVE_DOMAIN" ] || die "$d has no live copy. See: vhosty published"
+  [ -d "$LIVE_DIR" ] && [ "$LIVE_STATE" != "deleting" ] || die "$d's live copy is gone"
+  if [ -t 0 ] && [ -t 1 ]; then LIVE_TTY=1; fi
+  live_run "$@" || rc=$?
+  return "$rc"
+}
+
+cmd_published() {
+  need_config
+  local d any=0 state at
+  for d in $(live_domains); do
+    live_load "$d"
+    any=1
+    if [ ! -d "$LIVE_DIR" ]; then state="${R}live copy gone${N}"
+    elif [ "$LIVE_STATE" = "public" ]; then state="${G}public${N}"
+    else state="${Y}staged${N}"; fi
+    printf '%s%s%s  %s  https://%s\n' "$B" "$d" "$N" "$state" "$d"
+    printf '    %s%s, live copy of %s%s%s\n' "$D" "$LIVE_DIR" "$LIVE_FROM" "${LIVE_BRANCH:+ ($LIVE_BRANCH)}" "$N"
+    printf '    %sprivate: https://%s.%s%s\n' "$D" "$LIVE_NAME" "$VHOSTY_DOMAIN" "$N"
+    if [ -n "$LIVE_DEPLOY_AT" ]; then
+      at="$(date -d "@$LIVE_DEPLOY_AT" '+%Y-%m-%d %H:%M' 2>/dev/null || date -r "$LIVE_DEPLOY_AT" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$LIVE_DEPLOY_AT")"
+      if [ "$LIVE_DEPLOY_RESULT" = "ok" ]; then printf '    %slast deploy: %s%s%s\n' "$D" "$at" "${LIVE_DEPLOY_COMMIT:+, $LIVE_DEPLOY_COMMIT}" "$N"
+      else printf '    %slast deploy failed%s: %s (its log: %s)\n' "$R" "$N" "$at" "$(live_log "$d")"; fi
+    fi
+    printf '    %sruns as: %s%s\n' "$D" "$LIVE_USER" "$N"
+    if [ "$LIVE_STATE" = "public" ] && [ "$LIVE_QUEUE" = "yes" ]; then
+      printf '    %squeue worker: %s%s\n' "$D" "$(svc_state "queue-$LIVE_NAME")" "$N"
+    fi
+  done
+  [ "$any" = "1" ] || echo "Nothing is published. Publish a site with: vhosty publish <domain> <site>"
+}
+
+# For status and doctor
+live_checks() {
+  local d dir code tun
+  [ -n "$(live_domains)" ] || return 0
+  for d in $(live_domains); do
+    live_load "$d"
+    dir="$LIVE_DIR"
+    if [ -z "$LIVE_USER" ]; then bad "$d: published by an earlier vhosty, and runs as you, with access to everything you have. Move it to a user of its own"; continue; fi
+    if [ "$LIVE_STATE" = "deleting" ]; then bad "$d: removing its live copy stopped partway. Finish it: vhosty unpublish $d --delete"; continue; fi
+    if [ ! -d "$dir" ]; then bad "$d: the live copy, $dir, is gone (vhosty unpublish $d --delete)"; continue; fi
+    # As of the last deploy: the .env is the site user's to read
+    if [ -n "$LIVE_APP_ENV$LIVE_APP_DEBUG" ]; then
+      [ "$LIVE_APP_DEBUG" != "true" ] || bad "$d: APP_DEBUG=true, so error pages show its secrets to anyone (vhosty deploy $d --env)"
+      [ "$LIVE_APP_ENV" = "production" ] || warn "$d: APP_ENV isn't production (vhosty deploy $d --env)"
+    fi
+    [ "$LIVE_DEPLOY_RESULT" != "failed" ] || warn "$d: the last deploy failed (its log: $(live_log "$d"))"
+    if [ -n "$LIVE_DB_PORT" ] && ! container_running "$(live_db_container)"; then
+      bad "$d: its database isn't running. Start it: docker compose --project-directory $(if [ "$LIVE_DB_KIND" = "mysql" ]; then live_mysql_dir "$LIVE_DB_IMAGE"; else live_services_dir "$d"; fi) up -d"
+    fi
+    if [ "$LIVE_STATE" = "publishing" ]; then bad "$d: a publish stopped partway. Run vhosty publish $d to finish it, or vhosty unpublish $d to undo it"; continue; fi
+    [ "$LIVE_STATE" = "public" ] || { ok "$d: staged (https://$LIVE_NAME.$VHOSTY_DOMAIN)"; continue; }
+    if ! php_enabled && { [ -f "$dir/public/index.php" ] || [ -f "$dir/artisan" ]; }; then
+      bad "$d: public, but PHP (or sites) is off here, so it answers 503. Turn it back on (vhosty enable sites), or: vhosty unpublish $d"
+    fi
+    code="$(live_probe "$d")"
+    case "$code" in
+      ""|000|5*) bad "$d: the public listener answers ${code:-nothing} (vhosty logs web, vhosty logs live-$LIVE_NAME)" ;;
+      *) ok "$d: public, the live copy answers $code" ;;
+    esac
+    if [ "$LIVE_QUEUE" = "yes" ] && ! svc_running "queue-$LIVE_NAME"; then
+      bad "$d: its queue worker isn't running (vhosty logs queue-$LIVE_NAME)"
+    fi
+  done
+  if [ -n "$(live_ready)" ] && [ "$(systemctl show -p ActiveState --value vhosty-firewall.service 2>/dev/null || true)" != "active" ]; then
+    bad "the live copies' firewall isn't loaded, so they're stopped too. Run: vhosty rebuild (and see: systemctl status vhosty-firewall)"
+  fi
+  if [ -n "$(live_public)" ]; then
+    if svc_running cloudflared; then
+      tun="$(grep -c 'Registered tunnel connection' "$LOG_DIR/cloudflared.log" 2>/dev/null || true)"
+      ok "cloudflared running${tun:+ (connections registered since its log began: $tun)}"
+    else
+      bad "cloudflared isn't running, so nothing published is reachable (vhosty logs cloudflared; vhosty start cloudflared)"
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Command: prune (configs and leftovers for things that are gone)
 # ---------------------------------------------------------------------------
 # Site configs whose folder is gone, or no longer parked
@@ -7788,6 +10001,8 @@ stale_sites() {
     site_load "$name"
     dir="$(site_dir "$name" || true)"
     [ -n "$dir" ] && [ -d "$dir" ] && continue
+    # A live copy's record is how unpublish --delete finds its database and DNS
+    [ -z "$SITE_LIVE" ] || continue
     # The record of a database vhosty made is how it gets dropped: see cmd_prune
     worktree_db_outlives_folder || echo "$name"
   done
@@ -8047,6 +10262,11 @@ doctor_checks() {
     proxy_checks
   fi
 
+  if [ -n "$(live_domains)" ]; then
+    head_ "Published"
+    live_checks
+  fi
+
   head_ "Services"
   if is_linux; then
     if [ "$(loginctl show-user "$VHOSTY_USER" -p Linger --value 2>/dev/null)" = "yes" ]; then ok "start at boot (linger on)"
@@ -8122,6 +10342,13 @@ cmd_uninstall() {
     -y|--yes) export VHOSTY_YES=1 ;;
     *) die "Usage: vhosty uninstall [--yes]" ;;
   esac
+  if [ -n "$(live_public)" ]; then
+    warn "Published domains point at this machine's tunnel, which goes down with the services: $(live_public | tr '\n' ' ')"
+    warn "To take them off the internet properly (and put back the records they replaced), first: vhosty unpublish <domain>"
+  fi
+  if [ -n "$(live_domains)" ]; then
+    warn "Live copies stay where they are, in $SRV_DIR, with their users and databases. To remove one, first: vhosty unpublish <domain> --delete"
+  fi
   confirm "Stop and remove the vhosty services? (~/.vhosty and your DNS record stay)" N || { info "Cancelled."; return 0; }
   if is_linux; then
     for s in $(sd list-unit-files 'vhosty-*' --plain --no-legend 2>/dev/null | awk '{print $1}'; sd list-units 'vhosty-php@*' --all --plain --no-legend 2>/dev/null | awk '{print $1}'); do
@@ -8130,6 +10357,7 @@ cmd_uninstall() {
     rm -f "$UNIT_DIR/vhosty-caddy.service" "$UNIT_DIR/vhosty-php@.service" "$UNIT_DIR/vhosty-logs.service" "$UNIT_DIR/vhosty-logs.timer" "$UNIT_DIR"/vhosty-octane-*.service
     sd daemon-reload
     ok "removed the systemd user services"
+    public_remove
     info "Linger stays on (other user services may need it). To turn it off: sudo loginctl disable-linger $VHOSTY_USER"
   else
     for s in $(svc_all) logs $(launchd_stale); do
@@ -8204,6 +10432,25 @@ ${B}Git worktrees${N} ${D}(each its own <branch>--<site>.domain, .env and databa
                                      Remove the site and the database vhosty made; git removes the folder
                                      (never with --force; the branch stays), unless it was adopted with link
 
+${B}Publishing${N} ${D}(a live copy of a site on a public domain, through a Cloudflare Tunnel; Linux)${N}
+  vhosty publish <domain> [site] [--stage] [--branch B] [--copy-db | --import-db FILE] [--no-www]
+                 [--overwrite-dns] [--writable DIR] [--redis]
+                                     Clone the site (default: current folder) to $SRV_DIR/<domain>, with a Linux
+                                     user, a sandbox and a database of its own and a production .env, run its
+                                     deploy script, and point the domain at it. --stage stops before DNS: try it
+                                     at <domain-with-dashes>.domain. Records already there stop it;
+                                     --overwrite-dns saves and replaces them. The running site can write to
+                                     storage (or var, cache, tmp), and to each --writable folder
+  vhosty publish <domain>            Make a staged live copy public
+  vhosty deploy <domain> [--force]   Run its deploy script (git pull, build, migrate); --edit, --show. --env edits
+                                     its .env
+  vhosty run <domain> <command>      Run a command in the live copy, as its user: vhosty run x.dev php artisan about
+  vhosty published                   What's public and staged, and the last deploy
+  vhosty unpublish <domain> [--delete [--yes]]
+                                     Off the internet, with the old DNS records back; the live copy stays,
+                                     unless --delete (its folder, database and user too)
+  ${D}Logs: vhosty logs <name> (the app's), live-<name> (its PHP), queue-<name>, web, cloudflared${N}
+
 ${B}PHP${N}
   vhosty php [list]                  Installed versions, the default, and pins
   vhosty php install <version>       Install a PHP version (apt on Linux, Homebrew on macOS)
@@ -8266,7 +10513,8 @@ ${B}Config${N}
   vhosty edit [config|php|env]       Edit settings, PHP settings, or the token, then apply
   vhosty rebuild                     Regenerate config and reload services
   vhosty dns sync                    Point *.domain at this machine (Cloudflare), or show the record
-  vhosty update [self|caddy|php [V]] Update vhosty (latest release), Caddy, and the PHP versions in use
+  vhosty update [self|caddy|php [V]|cloudflared]
+                                     Update vhosty (latest release), Caddy, the PHP versions in use, and cloudflared
   vhosty validate                    Check the generated config
   vhosty cert                        Show the wildcard certificate and expiry
   vhosty doctor [--fix [--yes]]      Check DNS, certs, config, sites, services, and HTTPS; --fix repairs
@@ -8300,6 +10548,11 @@ main() {
     site|info)          cmd_site "${1:-}" ;;
     parked)             cmd_parked ;;
     worktree)           cmd_worktree "$@" ;;
+    publish)            cmd_publish "$@" ;;
+    unpublish)          cmd_unpublish "$@" ;;
+    published)          cmd_published ;;
+    deploy)             cmd_deploy "$@" ;;
+    run)                cmd_run "$@" ;;
     php)                cmd_php "$@" ;;
     isolate)            cmd_isolate "${1:-}" "${2:-}" ;;
     unisolate)          cmd_unisolate "${1:-}" ;;

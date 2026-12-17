@@ -35,6 +35,13 @@ _vhosty_worktrees() {
   (( ${#names} )) && _values 'worktree site' $names
 }
 
+# Domains with a live copy (vhosty publish)
+_vhosty_published() {
+  local -a domains
+  domains=( "$(_vhosty_dir)"/live/*/live.conf(N:h:t) )
+  (( ${#domains} )) && _values 'domain' $domains
+}
+
 _vhosty_proxies() {
   local -a proxies
   proxies=( "$(_vhosty_dir)"/proxies/*.conf(N:t:r) )
@@ -61,6 +68,11 @@ _vhosty_php_versions() {
 _vhosty_services() {
   local -a svcs
   svcs=( caddy php ${${(f)"$(_vhosty_php_versions_raw)"}/#/php-} octane ${${(f)"$(_vhosty_octane_sites)"}/#/octane-} )
+  # Published sites: the public's Caddy, the tunnel, live copies' PHP and queue workers
+  local units="$(_vhosty_dir)/public/units"
+  [ -f "$units/vhosty-web.service" ] && svcs+=( web )
+  [ -f "$units/vhosty-cloudflared.service" ] && svcs+=( cloudflared )
+  svcs+=( ${${(f)"$(print -l "$units"/vhosty-{live,queue}-*.service(N:t:r))"}/#vhosty-/} )
   _values 'service' $svcs
 }
 _vhosty_octane_sites() {
@@ -97,6 +109,11 @@ _vhosty() {
     'sites:List every name: proxies and sites, and their URLs'
     'site:Everything about one site'
     'worktree:A git worktree as a site (list, add, link, remove)'
+    'publish:Put a live copy of a site on a public domain (Cloudflare Tunnel)'
+    'unpublish:Take a domain off the internet (--delete removes the live copy)'
+    'published:What is public and staged'
+    'deploy:Run the deploy script of a published domain (--edit, --show, --env)'
+    'run:Run a command in a live copy, as its own user'
     'open:Open a site, proxy or port in the browser'
     'url:Print and copy the URL of a site, proxy or port'
     'php:PHP versions (list, install, default, which)'
@@ -145,7 +162,7 @@ _vhosty() {
     edit)          _values 'file' config php env ;;
     validate)      _values 'config' caddy php ;;
     dns)           _values 'action' sync ;;
-    update)        _values 'what' self caddy php ;;
+    update)        _values 'what' self caddy php cloudflared ;;
     park|unpark)   _files -/ ;;
     link)          _arguments '1:folder:_files -/' '--name[Site name]:name:' ;;
     unlink)        _vhosty_links ;;
@@ -173,6 +190,21 @@ _vhosty() {
       elif (( CURRENT == 4 )); then _message 'port, host:port or https://host:port'
       else _arguments '--insecure[an https target with its own certificate]'; fi ;;
     unproxy)       _vhosty_proxies ;;
+    publish)
+      if [ "${words[CURRENT-1]}" = "--writable" ]; then _message 'folder in the site, such as public/uploads'
+      elif [ "${words[CURRENT-1]}" = "--import-db" ]; then _files
+      elif [ "${words[CURRENT-1]}" = "--branch" ]; then _message 'branch'
+      elif [[ "${words[CURRENT]}" == -* ]]; then _values 'option' --stage --branch --copy-db --import-db --no-www --overwrite-dns --writable --redis
+      elif (( CURRENT == 3 )); then _alternative 'domains:domain:_vhosty_published' 'new:new domain:_message domain'
+      elif (( CURRENT == 4 )); then _vhosty_sites; fi ;;
+    unpublish)
+      if [[ "${words[CURRENT]}" == -* ]]; then _values 'option' --delete --yes
+      else _vhosty_published; fi ;;
+    deploy)
+      if [[ "${words[CURRENT]}" == -* ]]; then _values 'option' --edit --show --env --force
+      else _vhosty_published; fi ;;
+    run)
+      if (( CURRENT == 3 )); then _vhosty_published; else _message 'command'; fi ;;
     open|url|site) _alternative 'sites:site:_vhosty_sites' 'proxies:proxy:_vhosty_proxies' ;;
     unisolate)     _vhosty_sites ;;
     isolate)

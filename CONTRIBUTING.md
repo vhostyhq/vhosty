@@ -4,8 +4,9 @@
 
 vhosty gives what runs on a machine private HTTPS names on your tailnet: ports
 and named proxies everywhere, and for names nothing else claims, either folders
-it serves itself (PHP included) or another web server it forwards to. That's the
-line for what goes in.
+it serves itself (PHP included) or another web server it forwards to. It can also
+put the sites you choose on public domains of your own. That's the line for what
+goes in.
 
 **The core**, `bin/vhosty`:
 - names: the generated Caddyfile, the certificate and DNS record, Tailscale Serve,
@@ -15,6 +16,11 @@ line for what goes in.
 - forward: sending names to another local server (Herd, Valet, Lerd, any TLD).
   Presets hold data only (a TLD, addresses, a certificate folder), never commands
   that drive the other tool
+- publishing: a live copy of a site on a public domain through a Cloudflare
+  Tunnel, with its database, deploy script, queue worker and scheduler, each copy
+  shut in as a Linux user of its own. For personal sites, not hosting for others.
+  Nothing the public can reach runs as the user, and there's no option that makes
+  it
 - what keeps that working: `doctor`, `update`, logs, `prune`, error pages
 - Docker services, as a thin layer over `docker compose` (start, status, backup
   and restore), not a container platform

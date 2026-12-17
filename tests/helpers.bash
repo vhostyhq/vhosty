@@ -14,6 +14,10 @@ vhosty_setup() {
   mkdir -p "$VHOSTY_DIR/sites" "$HOME/stubs"
   PARKED="$HOME/Sites"
   mkdir -p "$PARKED"
+  # What vhosty publish installs as root, kept out of this machine's own folders
+  export VHOSTY_SRV_DIR="$HOME/srv" VHOSTY_ETC_DIR="$HOME/etc-vhosty" VHOSTY_LIB_DIR="$HOME/lib-vhosty" VHOSTY_SYS_UNIT_DIR="$HOME/sys-units"
+  # No test gets root: one that needs sudo brings a stub of its own
+  stub sudo 'echo "sudo in a test: $*" >&2; exit 1'
   # A tailnet address without a tailnet
   stub tailscale 'case "$1" in ip) echo 100.64.0.7 ;; esac'
   export PATH="$HOME/stubs:$PATH"

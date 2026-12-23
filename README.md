@@ -521,7 +521,9 @@ it. npm is never run; it's printed as a next step if there's a lockfile.
   A longer name is another database, so a sibling's `wt_x__ledger2` doesn't stop the drop
   of `wt_x__ledger`. vhosty says which file named it. If one of those files or
   folders can't be read, or the parent's database keys use a `${VAR}` that doesn't
-  resolve, vhosty can't tell, so it refuses, and prints how to drop it by hand. A sibling
+  resolve, vhosty can't tell, so it refuses, and prints how to drop it by hand. The
+  exception is a [published](#publishing) live copy, which is closed to you on purpose:
+  vhosty goes by its own record of the database it made for that copy. A sibling
   folder that isn't there gets a note and is skipped. A sqlite file that has become a
   link, or is reached through one, or is the parent's file, is refused too, and so is a
   folder that now resolves somewhere other than where the site was made. These are all

@@ -7516,10 +7516,35 @@ EOF
   } | awk -F'\t' '!seen[$2]++'
 }
 
+# A folder that can't be read, but is a live copy (vhosty publish): closed to you on
+# purpose, so vhosty's own record of its database stands in for its .env. It never has
+# one of dev's: live_db_make gives it its own, and the firewall lets it reach no other
+# on this machine. Returns 0 when the record is whole and is for another database, 2
+# when it's for this one, and 1 when it isn't a live copy vhosty can vouch for.
+worktree_live_elsewhere() ( # worktree_live_elsewhere DIR TOKEN (a subshell: live_load sets LIVE_*)
+  for d in $(live_domains); do
+    live_load "$d"
+    [ "$LIVE_DIR" = "$1" ] || continue
+    # The folder, name and user vhosty gives it. One without a user of its own runs as you.
+    [ "$LIVE_DOMAIN" = "$d" ] && [ "$1" = "$(live_root "$d")/app" ] && [ "$LIVE_NAME" = "$(live_name "$d")" ] \
+      && [ "$LIVE_USER" = "$(live_user_name "$LIVE_NAME")" ] || return 1
+    [ "$(lower "$LIVE_DB_NAME")" != "$(lower "$2")" ] || return 2
+    case "$LIVE_DB_KIND" in
+      "") [ -z "$LIVE_DB_NAME$LIVE_DB_PORT" ] || return 1 ;;   # it has none
+      sqlite) [ -n "$LIVE_DB_NAME" ] || return 1 ;;
+      mysql|postgres) [ -n "$LIVE_DB_NAME" ] && [ -n "$LIVE_DB_PORT" ] || return 1 ;;
+      *) return 1 ;;
+    esac
+    return 0
+  done
+  return 1
+)
+
 # Blunt on purpose: the database's whole name anywhere in any .env* of anything
-# else stops the drop, and so does anything that can't be read. Says why, and returns 0.
+# else stops the drop, and so does anything that can't be read, but for a live copy
+# that vhosty has on record with another database. Says why, and returns 0.
 worktree_db_still_used() { # worktree_db_still_used TOKEN SELF DIR PARENT REPO
-  local token="$1" self="$2" dir="$3" parent="$4" repo="$5" own kind d f key v name seen_parent=0 hit
+  local token="$1" self="$2" dir="$3" parent="$4" repo="$5" own kind d f key v name seen_parent=0 hit live
   own="$(worktree_real "$dir" || true)"
   set --
   while IFS="$(printf '\t')" read -r kind d; do
@@ -7531,7 +7556,15 @@ worktree_db_still_used() { # worktree_db_still_used TOKEN SELF DIR PARENT REPO
     fi
     [ "$kind" != "P" ] || seen_parent=1
     [ -z "$own" ] || [ "$(worktree_real "$d" || true)" != "$own" ] || continue
+    # The parent's own .env always has to be read
+    live=1
+    if [ "$kind" != "P" ]; then live=0; worktree_live_elsewhere "$d" "$token" || live=$?; fi
+    if [ "$live" = "2" ]; then
+      echo "$d is a live copy, and vhosty has it on record as that one's database"
+      return 0
+    fi
     if [ ! -r "$d" ] || [ ! -x "$d" ]; then
+      [ "$live" != "0" ] || continue
       echo "$d can't be read, so vhosty can't tell whether that uses it"
       return 0
     fi
@@ -7540,6 +7573,7 @@ worktree_db_still_used() { # worktree_db_still_used TOKEN SELF DIR PARENT REPO
       case "$f" in */.env.example|*/.env.sample|*/.env.dist|*/.env.template) continue ;; esac
       [ -e "$f" ] || [ -L "$f" ] || continue
       if [ ! -r "$f" ]; then
+        [ "$live" != "0" ] || continue
         echo "$f can't be read, so vhosty can't tell whether that uses it"
         return 0
       fi

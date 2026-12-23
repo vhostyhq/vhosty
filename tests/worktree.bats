@@ -27,6 +27,8 @@ setup() {
 
 teardown() {
   [ -z "${CADDY_PID:-}" ] || kill "$CADDY_PID" 2>/dev/null || true
+  # A closed folder (live_copy) can't be cleaned up
+  [ ! -d "${VHOSTY_SRV_DIR:-}/example.com/app" ] || chmod -R u+rwX "$VHOSTY_SRV_DIR"
 }
 
 vhosty() { "${VHOSTY_TEST_BASH:-bash}" "$ROOT/bin/vhosty" "$@"; }
@@ -3467,6 +3469,97 @@ DB_DATABASE=wt_someone_else"
   not_dropped "$PARKED/other/.env can't be read"
   assert_contains "$output" "DROP DATABASE"
   chmod 644 "$PARKED/other/.env"
+}
+
+# live_copy KIND DB [PORT]: the live copy of example.com as vhosty publish leaves it, a
+# site whose folder is there but closed. Its .env names nothing: only the record can tell.
+live_copy() {
+  local app="$VHOSTY_SRV_DIR/example.com/app"
+  mkdir -p "$app" "$VHOSTY_DIR/live/example.com"
+  echo 'DB_CONNECTION=closed' >"$app/.env"
+  site_conf example-com "SITE_PATH=$app
+SITE_LINKED=yes
+SITE_LIVE=example.com"
+  cat >"$VHOSTY_DIR/live/example.com/live.conf" <<EOF
+LIVE_DOMAIN=example.com
+LIVE_NAME=example-com
+LIVE_USER=vhs-example-com
+LIVE_DIR=$app
+LIVE_STATE=public
+LIVE_DB_KIND=$1
+LIVE_DB_NAME=$2
+LIVE_DB_PORT=${3:-}
+EOF
+  chmod 0111 "$app"
+}
+
+needs_closed_folders() { [ "$(id -u)" != 0 ] || skip "root can read everything"; }
+
+@test "guard: a live copy that can't be read doesn't stop the drop, whatever database it has" {
+  needs_closed_folders
+  with_mysql_worktree
+  for db in "mysql live_example_com 48100" "postgres live_example_com 48100" "sqlite $VHOSTY_SRV_DIR/example.com/data/database.sqlite" ""; do
+    [ ! -d "$VHOSTY_SRV_DIR" ] || chmod -R u+rwX "$VHOSTY_SRV_DIR"
+    # shellcheck disable=SC2086
+    set -- $db
+    live_copy "${1:-}" "${2:-}" "${3:-}"
+    run vh worktree_db_still_used wt_feature_x__ledger feature-x--ledger "$VHOSTY_DIR/worktrees/ledger/feature-x" ledger "$PARKED/ledger"
+    [ "$status" -eq 1 ] || { echo "$db: $output" >&2; false; }
+    [ -z "$output" ]
+  done
+  run vhosty worktree remove feature-x--ledger --yes
+  [ "$status" -eq 0 ] || { echo "$output" >&2; false; }
+  [ ! -e "$HOME/db/mysql/wt_feature_x__ledger" ]
+  [ ! -e "$VHOSTY_DIR/sites/feature-x--ledger.conf" ]
+}
+
+@test "guard: a live copy whose .env alone can't be read doesn't stop the drop, but what can be read still counts" {
+  needs_closed_folders
+  with_mysql_worktree
+  live_copy mysql live_example_com 48100
+  app="$VHOSTY_SRV_DIR/example.com/app"
+  chmod 755 "$app"
+  chmod 000 "$app/.env"
+  echo 'DB_DATABASE=wt_feature_x__ledger' >"$app/.env.local"
+  not_dropped "$app/.env.local still names it"
+  rm "$app/.env.local"
+  run vhosty worktree remove feature-x--ledger --yes
+  [ "$status" -eq 0 ] || { echo "$output" >&2; false; }
+  [ ! -e "$HOME/db/mysql/wt_feature_x__ledger" ]
+}
+
+@test "guard: a live copy on record with this database stops the drop" {
+  needs_closed_folders
+  with_mysql_worktree
+  live_copy mysql WT_feature_x__ledger 48100
+  not_dropped "$VHOSTY_SRV_DIR/example.com/app is a live copy, and vhosty has it on record as that one's database"
+}
+
+@test "guard: next to a live copy, another site that can't be read still stops the drop" {
+  needs_closed_folders
+  with_mysql_worktree
+  live_copy mysql live_example_com 48100
+  mkdir -p "$PARKED/other"
+  chmod 000 "$PARKED/other"
+  not_dropped "$PARKED/other can't be read"
+  chmod 755 "$PARKED/other"
+}
+
+@test "guard: a closed folder that vhosty's record doesn't vouch for stops the drop" {
+  needs_closed_folders
+  with_mysql_worktree
+  live_copy mysql live_example_com 48100
+  app="$VHOSTY_SRV_DIR/example.com/app"; rec="$VHOSTY_DIR/live/example.com/live.conf"
+  cp "$rec" "$HOME/rec"
+  # No user of its own (it would run as you), another's, a half-written database, another folder
+  for line in LIVE_USER= LIVE_USER=vhs-other LIVE_DB_NAME= LIVE_DB_PORT= LIVE_DB_KIND= LIVE_DB_KIND=other LIVE_DOMAIN=other.com LIVE_DIR=/elsewhere; do
+    cp "$HOME/rec" "$rec"
+    echo "$line" >>"$rec"
+    not_dropped "$app can't be read"
+  done
+  # The site says it's a live copy, but there's no record of one
+  rm "$rec"
+  not_dropped "$app can't be read"
 }
 
 @test "guard: a parent folder that can't be read can't be told, with a worktree outside it [A2d]" {

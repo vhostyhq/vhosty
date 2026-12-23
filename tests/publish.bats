@@ -710,6 +710,10 @@ EOF
   [ -f "$HOME/srv/example.com/data/database.sqlite" ]
   grep -q "^DB_DATABASE=$HOME/srv/example.com/data/database.sqlite" "$HOME/srv/example.com/app/.env"
   grep -q 'LIVE_DB_KIND=sqlite' "$VHOSTY_DIR/live/example.com/live.conf"
+  # That record is what vhosty worktree remove goes by, as it can't read the live .env
+  vh worktree_live_elsewhere "$HOME/srv/example.com/app" wt_x__portfolio
+  run vh worktree_live_elsewhere "$HOME/srv/example.com/app" "$HOME/srv/example.com/data/database.sqlite"
+  [ "$status" -eq 2 ]
 }
 
 @test "cloudflared and queue workers are services while something's public" {
